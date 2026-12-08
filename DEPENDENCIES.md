@@ -11,7 +11,7 @@ versions is yanked, and `cargo deny check licenses` accepts all of them with the
 existing `deny.toml`.
 
 **ml-dsa 0.1.2** (SHARK-4498) produces the post-quantum response signature:
-ML-DSA-65 (FIPS 204), key from `KeyGen_internal` over a 32-byte seed the sidecar
+ML-DSA-87 (FIPS 204), key from `KeyGen_internal` over a 32-byte seed the sidecar
 derives with HKDF-SHA256 from the dstack seed, deterministic signing with an
 empty context. Pinned `=0.1.2` with default features off and only `alloc` and
 `zeroize` enabled: no PKCS#8, no `getrandom`. License Apache-2.0 OR MIT;
@@ -26,7 +26,7 @@ cross-implementation check against `@noble/post-quantum` (the SDK's verifier)
 cover the main risks; swapping the crate later does not change the wire format.
 
 **base64 0.22.1** (already in the tree through other crates) encodes the
-3309-byte ML-DSA signature for the `vRPC-Signature-MLDSA65` header, a third
+4627-byte ML-DSA signature for the `vRPC-Signature-MLDSA87` header, a third
 smaller than hex. Default features off, `alloc` on. License MIT OR Apache-2.0.
 
 **hpke 0.14.1** opens the HPKE request envelope (Base mode, DHKEM(X25519,

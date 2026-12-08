@@ -27,7 +27,7 @@
 //! deferred design question, not needed for this guarantee.
 //!
 //! `SigningState` holds the Ed25519 keypair derived from dstack-KMS at boot,
-//! and an ML-DSA-65 (FIPS 204) keypair derived from the same 32-byte seed:
+//! and an ML-DSA-87 (FIPS 204) keypair derived from the same 32-byte seed:
 //! `xi = HKDF-SHA256(ikm = seed, salt = empty, info = MLDSA_KEY_INFO)`, then
 //! `ML-DSA.KeyGen_internal(xi)`. Both keys sign the same 104-byte pre-image;
 //! ML-DSA uses the deterministic variant with an empty context string.
@@ -41,7 +41,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey, SECRET_KEY_LENGTH};
 use hkdf::Hkdf;
-use ml_dsa::{MlDsa65, B32};
+use ml_dsa::{MlDsa87, B32};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -53,11 +53,11 @@ pub const REQ_HASH_OFFSET: usize = 32;
 pub const RESP_HASH_OFFSET: usize = 64;
 pub const TIMESTAMP_OFFSET: usize = 96;
 
-/// HKDF `info` that derives the ML-DSA-65 seed from the dstack seed.
-pub const MLDSA_KEY_INFO: &[u8] = b"vRPC ML-DSA-65 signing key v1";
-/// FIPS 204 ML-DSA-65 sizes.
-pub const MLDSA65_PUBKEY_LEN: usize = 1952;
-pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
+/// HKDF `info` that derives the ML-DSA-87 seed from the dstack seed.
+pub const MLDSA_KEY_INFO: &[u8] = b"vRPC ML-DSA-87 signing key v1";
+/// FIPS 204 ML-DSA-87 sizes.
+pub const MLDSA87_PUBKEY_LEN: usize = 2592;
+pub const MLDSA87_SIGNATURE_LEN: usize = 4627;
 
 /// Maximum byte length accepted for a chain id.
 const CHAIN_ID_MAX_LEN: usize = 64;
@@ -97,8 +97,8 @@ pub struct SigningState {
 
 struct SigningInner {
     signing_key: SigningKey,
-    mldsa_key: ml_dsa::SigningKey<MlDsa65>,
-    /// Encoded ML-DSA-65 public key, served by `/attestation`.
+    mldsa_key: ml_dsa::SigningKey<MlDsa87>,
+    /// Encoded ML-DSA-87 public key, served by `/attestation`.
     mldsa_pubkey: Vec<u8>,
     kem_secret: Zeroizing<[u8; 32]>,
     chain_id: String,
@@ -114,7 +114,7 @@ struct SigningInner {
 #[derive(Debug, Clone)]
 pub struct SignedResponse {
     pub signature: [u8; 64],
-    /// ML-DSA-65 signature over the same pre-image, `MLDSA65_SIGNATURE_LEN` bytes.
+    /// ML-DSA-87 signature over the same pre-image, `MLDSA87_SIGNATURE_LEN` bytes.
     pub mldsa_signature: Vec<u8>,
     pub timestamp_ms: u64,
     pub pubkey: [u8; 32],
@@ -130,7 +130,7 @@ impl SignedResponse {
     }
 
     /// Standard base64 with padding (RFC 4648 section 4) for the
-    /// `vRPC-Signature-MLDSA65` header: 4412 chars, a third smaller than hex.
+    /// `vRPC-Signature-MLDSA87` header: 6172 chars, a third smaller than hex.
     pub fn mldsa_signature_b64(&self) -> String {
         BASE64.encode(&self.mldsa_signature)
     }
@@ -204,7 +204,7 @@ impl SigningState {
         &self.inner.pubkey_hex
     }
 
-    /// Encoded ML-DSA-65 public key (`MLDSA65_PUBKEY_LEN` bytes).
+    /// Encoded ML-DSA-87 public key (`MLDSA87_PUBKEY_LEN` bytes).
     pub fn mldsa_pubkey_bytes(&self) -> &[u8] {
         &self.inner.mldsa_pubkey
     }
@@ -246,7 +246,7 @@ impl SigningState {
             .mldsa_key
             .expanded_key()
             .sign_deterministic(&pre_image, &[])
-            .map_err(|_| anyhow!("ML-DSA-65 signing failed"))?
+            .map_err(|_| anyhow!("ML-DSA-87 signing failed"))?
             .encode()
             .to_vec();
         Ok(SignedResponse {
@@ -290,14 +290,14 @@ pub(crate) fn now_ms() -> Result<u64> {
     u64::try_from(d.as_millis()).context("clock overflow > u64 ms")
 }
 
-fn derive_mldsa_key(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<ml_dsa::SigningKey<MlDsa65>> {
+fn derive_mldsa_key(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<ml_dsa::SigningKey<MlDsa87>> {
     let mut xi = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, seed)
         .expand(MLDSA_KEY_INFO, xi.as_mut())
         .map_err(|_| anyhow!("HKDF expand for the ML-DSA seed failed"))?;
-    let key = ml_dsa::SigningKey::<MlDsa65>::from_seed(&B32::from(*xi));
-    if key.as_ref().encode().len() != MLDSA65_PUBKEY_LEN {
-        return Err(anyhow!("ML-DSA-65 public key has an unexpected length"));
+    let key = ml_dsa::SigningKey::<MlDsa87>::from_seed(&B32::from(*xi));
+    if key.as_ref().encode().len() != MLDSA87_PUBKEY_LEN {
+        return Err(anyhow!("ML-DSA-87 public key has an unexpected length"));
     }
     Ok(key)
 }
@@ -355,10 +355,10 @@ mod tests {
         );
     }
 
-    fn mldsa_verifying_key(state: &SigningState) -> ml_dsa::VerifyingKey<MlDsa65> {
-        let enc = ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(state.mldsa_pubkey_bytes())
-            .expect("1952-byte ML-DSA-65 public key");
-        ml_dsa::VerifyingKey::<MlDsa65>::decode(&enc)
+    fn mldsa_verifying_key(state: &SigningState) -> ml_dsa::VerifyingKey<MlDsa87> {
+        let enc = ml_dsa::EncodedVerifyingKey::<MlDsa87>::try_from(state.mldsa_pubkey_bytes())
+            .expect("2592-byte ML-DSA-87 public key");
+        ml_dsa::VerifyingKey::<MlDsa87>::decode(&enc)
     }
 
     #[test]
@@ -366,12 +366,12 @@ mod tests {
         let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
         let (req, resp) = (b"{\"id\":1}".as_slice(), b"{\"result\":\"0x1\"}".as_slice());
         let signed = state.sign_with_timestamp(req, resp, 42).unwrap();
-        assert_eq!(state.mldsa_pubkey_bytes().len(), MLDSA65_PUBKEY_LEN);
-        assert_eq!(signed.mldsa_signature.len(), MLDSA65_SIGNATURE_LEN);
-        assert_eq!(signed.mldsa_signature_b64().len(), 4412);
+        assert_eq!(state.mldsa_pubkey_bytes().len(), MLDSA87_PUBKEY_LEN);
+        assert_eq!(signed.mldsa_signature.len(), MLDSA87_SIGNATURE_LEN);
+        assert_eq!(signed.mldsa_signature_b64().len(), 6172);
 
         let pre = build_pre_image(&sha256(b"1"), &sha256(req), &sha256(resp), 42);
-        let sig = ml_dsa::Signature::<MlDsa65>::try_from(signed.mldsa_signature.as_slice())
+        let sig = ml_dsa::Signature::<MlDsa87>::try_from(signed.mldsa_signature.as_slice())
             .expect("decodable signature");
         let vk = mldsa_verifying_key(&state);
         assert!(vk.verify_with_context(&pre, &[], &sig));
@@ -402,12 +402,12 @@ mod tests {
 
     #[test]
     fn mldsa_key_derivation_is_pinned() {
-        // Pins HKDF-SHA256(seed, info = MLDSA_KEY_INFO) -> ML-DSA-65 KeyGen_internal:
+        // Pins HKDF-SHA256(seed, info = MLDSA_KEY_INFO) -> ML-DSA-87 KeyGen_internal:
         // a change here re-keys every deployed node.
         let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
         assert_eq!(
             hex::encode(sha256(state.mldsa_pubkey_bytes())),
-            "2cf2442cc84de8b342d206505084af35ac25f2dfc3d71d338d55c1eedf699c48"
+            "972966a18c76f6fc7e00c8f351d32a2ee9ee2bb5121b80a1880f256e8f0c0942"
         );
     }
 

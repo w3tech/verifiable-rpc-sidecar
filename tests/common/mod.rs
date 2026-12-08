@@ -639,16 +639,16 @@ pub fn verify_signed_response(
     let vk = VerifyingKey::from_bytes(&pk32).map_err(to_err)?;
     vk.verify(&pre, &sig64.into()).map_err(to_err)?;
 
-    // The ML-DSA-65 signature rides next to Ed25519 on every signed response;
+    // The ML-DSA-87 signature rides next to Ed25519 on every signed response;
     // its key comes from `/attestation`, so here only its encoding is checked.
     use base64::Engine as _;
-    let mldsa_b64 = header_str(&resp.headers, "vrpc-signature-mldsa65");
+    let mldsa_b64 = header_str(&resp.headers, "vrpc-signature-mldsa87");
     let mldsa = base64::engine::general_purpose::STANDARD
         .decode(mldsa_b64)
         .map_err(to_err)?;
-    if mldsa.len() != 3309 {
+    if mldsa.len() != 4627 {
         return Err(format!(
-            "ML-DSA-65 signature must be 3309B, got {}",
+            "ML-DSA-87 signature must be 4627B, got {}",
             mldsa.len()
         ));
     }

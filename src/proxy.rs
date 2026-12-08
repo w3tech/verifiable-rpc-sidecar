@@ -263,7 +263,7 @@ fn build_signed_response(
         .header("vRPC-Signature", signed.signature_hex())
         .header("vRPC-Timestamp", signed.timestamp_ms.to_string())
         .header("vRPC-Pubkey", signed.pubkey_hex())
-        .header("vRPC-Signature-MLDSA65", signed.mldsa_signature_b64());
+        .header("vRPC-Signature-MLDSA87", signed.mldsa_signature_b64());
     builder
         .body(Body::from(response_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
