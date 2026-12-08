@@ -12,7 +12,7 @@ use ed25519_dalek::{Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::kem::{X25519HkdfSha256, XWingRejectNonContrib};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use serde_json::Value;
 use sha2::Sha256;
@@ -124,12 +124,25 @@ struct ClientCtx {
 }
 
 fn seal(pk_r: &[u8], plaintext: &[u8]) -> (Vec<u8>, ClientCtx) {
-    let v = env0();
-    let pk = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(pk_r).expect("pkR");
-    let (enc, mut ctx) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+    seal_kem::<X25519HkdfSha256>(&env0(), pk_r, plaintext)
+}
+
+/// Seal to the signer's X-Wing key under the X-Wing suite header.
+fn seal_xwing(plaintext: &[u8]) -> (Vec<u8>, ClientCtx) {
+    seal_kem::<XWingRejectNonContrib>(
+        &vectors()["xwing_envelopes"][0],
+        signer().xwing_pubkey_bytes(),
+        plaintext,
+    )
+}
+
+/// `v` is a vector envelope of the suite; its `hdr` and `info` are reused.
+fn seal_kem<K: hpke::Kem>(v: &Value, pk_r: &[u8], plaintext: &[u8]) -> (Vec<u8>, ClientCtx) {
+    let pk = K::PublicKey::from_bytes(pk_r).expect("pkR");
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, K>(
         &OpModeS::Base,
         &pk,
-        &vector_hex(&v, "info"),
+        &vector_hex(v, "info"),
         &mut OsRng,
     )
     .expect("hpke sender");
@@ -138,7 +151,7 @@ fn seal(pk_r: &[u8], plaintext: &[u8]) -> (Vec<u8>, ClientCtx) {
     ctx.export(b"message/bhttp response", &mut secret)
         .expect("hpke export");
     let enc = enc.to_bytes().to_vec();
-    let mut body = vector_hex(&v, "hdr");
+    let mut body = vector_hex(v, "hdr");
     body.extend_from_slice(&enc);
     body.extend_from_slice(&ct);
     (body, ClientCtx { enc, secret })
@@ -401,6 +414,10 @@ fn assert_signature(headers: &HeaderMap, outer_req: &[u8], outer_resp: &[u8]) {
     assert!(
         signature_verifies(headers, outer_req, outer_resp),
         "signature verifies"
+    );
+    assert_eq!(
+        header(headers, "vrpc-pubkey-mldsa"),
+        format!("0x{}", hex::encode(sha256(signer().mldsa_pubkey_bytes())))
     );
 }
 
@@ -1003,12 +1020,13 @@ async fn node_response_is_reduced_to_status_content_type_and_body() {
             "content-type",
             "vrpc-batch-size",
             "vrpc-pubkey",
+            "vrpc-pubkey-mldsa",
             "vrpc-signature",
             "vrpc-signature-mldsa",
             "vrpc-timestamp"
         ]
     );
-    assert_eq!(x.headers.len(), 6);
+    assert_eq!(x.headers.len(), 7);
 }
 
 #[tokio::test]
@@ -1129,6 +1147,57 @@ async fn inner_error_vector_is_reproduced() {
     };
     assert_eq!(open_response(&go, &outer_resp), bhttp_response);
     assert_signature(&headers, &outer_req, &outer_resp);
+    assert_eq!(upstream.conns(), 0);
+}
+
+#[tokio::test]
+async fn xwing_round_trip_is_sealed_and_signed() {
+    let (url, upstream) = mock(OK_REPLY).await;
+    let (outer_req, client) = seal_xwing(&bhttp_request(b"GET", b"/", &[], b""));
+    assert_eq!(&outer_req[..7], [0x01, 0x64, 0x7a, 0x00, 0x01, 0x00, 0x02]);
+    assert_eq!(client.enc.len(), 1120);
+    let (status, headers, body) = run(&url, outer_req.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "content-type"), "message/ohttp-res");
+    assert_signature(&headers, &outer_req, &body);
+    assert_eq!(inner_response(&client, &body).content(), OK_BODY);
+    assert_eq!(upstream.conns(), 1);
+}
+
+#[tokio::test]
+async fn xwing_inner_error_vector_is_reproduced() {
+    let e = vectors()["xwing_envelopes"][1].clone();
+    assert_eq!(e["name"], "xwing-inner-error-bad-request");
+    let (url, upstream) = mock(OK_REPLY).await;
+    let outer_req = vector_hex(&e, "encapsulated_request");
+    let (status, headers, outer_resp) = run(&url, outer_req.clone()).await;
+    assert_eq!(Some(u64::from(status)), e["outer_status"].as_u64());
+    let go = ClientCtx {
+        enc: vector_hex(&e, "enc"),
+        secret: vector_hex(&e, "export_secret")
+            .try_into()
+            .expect("32-byte secret"),
+    };
+    assert_eq!(
+        open_response(&go, &outer_resp),
+        vector_hex(&e, "bhttp_response")
+    );
+    assert_signature(&headers, &outer_req, &outer_resp);
+    assert_eq!(upstream.conns(), 0);
+}
+
+#[tokio::test]
+async fn xwing_rejected_vectors_get_the_ohttp_key_problem() {
+    let (url, upstream) = mock(OK_REPLY).await;
+    for r in vectors()["xwing_rejected_requests"]
+        .as_array()
+        .expect("array")
+    {
+        let (status, headers, resp) = run(&url, vector_hex(r, "encapsulated_request")).await;
+        assert_eq!(status, 400, "{}", r["name"]);
+        assert_no_vrpc_header(&headers);
+        assert_eq!(resp, OHTTP_KEY_PROBLEM_BODY, "{}", r["name"]);
+    }
     assert_eq!(upstream.conns(), 0);
 }
 
@@ -1477,6 +1546,7 @@ mod router {
                 "date",
                 "vrpc-batch-size",
                 "vrpc-pubkey",
+                "vrpc-pubkey-mldsa",
                 "vrpc-signature",
                 "vrpc-signature-mldsa",
                 "vrpc-timestamp"
@@ -1776,6 +1846,31 @@ mod router {
     }
 
     #[tokio::test]
+    async fn outcome_line_names_the_kem() {
+        let (capture, _second, _guard) = capture_traces();
+        let (url, _) = mock(OK_REPLY).await;
+        let get = bhttp_request(b"GET", b"/", &[], b"");
+        assert_eq!(run(&url, seal_xwing(&get).0).await.0, 200);
+        assert_eq!(run(&url, seal(&pk_r(), &get).0).await.0, 200);
+        assert_eq!(run(&url, vec![0xa5; 60]).await.0, 400);
+
+        let text = captured(&capture);
+        let kems: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("confidential call"))
+            .map(|l| {
+                ["x-wing", "x25519", "none"]
+                    .into_iter()
+                    .find(|k| {
+                        l.contains(&format!("kem={k} ")) || l.contains(&format!("kem=\"{k}\" "))
+                    })
+                    .unwrap_or_else(|| panic!("no kem in {l}"))
+            })
+            .collect();
+        assert_eq!(kems, ["x-wing", "x25519", "none"]);
+    }
+
+    #[tokio::test]
     async fn trace_capture_holds_one_outcome_line_per_call_and_no_content() {
         let (capture, _second, _guard) = capture_traces();
 
@@ -1868,6 +1963,7 @@ mod router {
         ] {
             let line = line_of(class);
             for field in [
+                "kem=",
                 "status=",
                 "inner_status=",
                 "batch_size=",

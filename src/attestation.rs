@@ -14,8 +14,9 @@
 //! always bound into the quote.
 //!
 //! REPORTDATA v2 (`?v=2`) =
-//! `SHA-256("vRPC-REPORTDATA-v2" || mldsa_pubkey (2592B)) || user_nonce (32B)`
-//! — binds only the ML-DSA-87 key; the Ed25519 key is attested by v1.
+//! `SHA-256("vRPC-REPORTDATA-v2" || mldsa_pubkey (2592B) || xwing_pubkey (1216B)) || user_nonce (32B)`
+//! — binds the post-quantum keys: ML-DSA-87 for signatures, X-Wing for Ankr
+//! Confidential RPC encryption. The Ed25519 key is attested by v1.
 //! Any other `v` → `400 Bad Request`.
 //!
 //! The caller MUST supply a 32-byte nonce as `?nonce=<hex>`. Missing or
@@ -40,7 +41,7 @@ use crate::util::prefixed_hex;
 pub const REPORT_DATA_LEN: usize = 64;
 pub const REPORT_DATA_PUBKEY_OFFSET: usize = 0;
 pub const REPORT_DATA_NONCE_OFFSET: usize = 32;
-/// Domain tag hashed in front of the ML-DSA public key in REPORTDATA v2.
+/// Domain tag hashed in front of the public keys in REPORTDATA v2.
 pub const REPORT_DATA_V2_TAG: &[u8] = b"vRPC-REPORTDATA-v2";
 
 /// Which REPORTDATA layout a quote is bound to.
@@ -69,6 +70,8 @@ struct AttestationInner {
     signing_pubkey: [u8; 32],
     mldsa_pubkey: Vec<u8>,
     mldsa_pubkey_hex: String,
+    xwing_pubkey: Vec<u8>,
+    xwing_pubkey_hex: String,
     compose_hash: String,
     app_compose: String,
     info_json: Bytes,
@@ -82,6 +85,10 @@ pub struct AttestationResponse {
     /// Public key the quote binds, hex-encoded, `0x`-prefixed: the Ed25519
     /// key (32 B) for v1, the ML-DSA-87 key (2592 B) for v2.
     pub pubkey: String,
+    /// v2 only: the X-Wing key (1216 B, `0x`-prefixed hex) Ankr Confidential
+    /// RPC requests are encrypted to.
+    #[serde(rename = "encryptionPubkey", skip_serializing_if = "Option::is_none")]
+    pub encryption_pubkey: Option<String>,
     /// `app-compose.json` content hash from `dstack info`. Empty if unset by
     /// the simulator.
     #[serde(rename = "composeHash")]
@@ -113,6 +120,7 @@ impl AttestationState {
         dstack: DstackClient,
         signing_pubkey: [u8; 32],
         mldsa_pubkey: Vec<u8>,
+        xwing_pubkey: Vec<u8>,
         allow_empty_compose_hash: bool,
     ) -> Result<Self> {
         let info = dstack.info().await.context("dstack info")?;
@@ -125,6 +133,8 @@ impl AttestationState {
                 signing_pubkey,
                 mldsa_pubkey_hex: prefixed_hex(&mldsa_pubkey),
                 mldsa_pubkey,
+                xwing_pubkey_hex: prefixed_hex(&xwing_pubkey),
+                xwing_pubkey,
                 compose_hash,
                 app_compose,
                 info_json,
@@ -140,6 +150,8 @@ impl AttestationState {
                 signing_pubkey,
                 mldsa_pubkey: Vec::new(),
                 mldsa_pubkey_hex: String::new(),
+                xwing_pubkey: Vec::new(),
+                xwing_pubkey_hex: String::new(),
                 compose_hash: String::new(),
                 app_compose: String::new(),
                 info_json: Bytes::from_static(b"{}"),
@@ -162,15 +174,17 @@ impl AttestationState {
         nonce: [u8; 32],
         version: ReportDataVersion,
     ) -> Result<AttestationResponse> {
-        let (report_data, pubkey, report_data_version) = match version {
+        let (report_data, pubkey, encryption_pubkey, report_data_version) = match version {
             ReportDataVersion::V1 => (
                 build_report_data(self.inner.signing_pubkey, nonce),
                 prefixed_hex(&self.inner.signing_pubkey),
                 None,
+                None,
             ),
             ReportDataVersion::V2 => (
-                build_report_data_v2(&self.inner.mldsa_pubkey, nonce),
+                build_report_data_v2(&self.inner.mldsa_pubkey, &self.inner.xwing_pubkey, nonce),
                 self.inner.mldsa_pubkey_hex.clone(),
+                Some(self.inner.xwing_pubkey_hex.clone()),
                 Some(version.as_u8()),
             ),
         };
@@ -183,6 +197,7 @@ impl AttestationState {
         Ok(AttestationResponse {
             quote,
             pubkey,
+            encryption_pubkey,
             compose_hash: self.inner.compose_hash.clone(),
             app_compose: self.inner.app_compose.clone(),
             report_data_version,
@@ -220,12 +235,18 @@ pub fn build_report_data(signing_pubkey: [u8; 32], user_nonce: [u8; 32]) -> [u8;
     out
 }
 
-/// Build REPORTDATA v2: `SHA-256(tag || mldsa_pubkey)` followed by the 32B
-/// caller-supplied nonce. Only the ML-DSA key is bound into the quote.
-pub fn build_report_data_v2(mldsa_pubkey: &[u8], user_nonce: [u8; 32]) -> [u8; REPORT_DATA_LEN] {
+/// Build REPORTDATA v2: `SHA-256(tag || mldsa_pubkey || xwing_pubkey)` followed
+/// by the 32B caller-supplied nonce. Both keys have a fixed length, so no
+/// length prefix is needed.
+pub fn build_report_data_v2(
+    mldsa_pubkey: &[u8],
+    xwing_pubkey: &[u8],
+    user_nonce: [u8; 32],
+) -> [u8; REPORT_DATA_LEN] {
     let mut hasher = Sha256::new();
     hasher.update(REPORT_DATA_V2_TAG);
     hasher.update(mldsa_pubkey);
+    hasher.update(xwing_pubkey);
     let binding: [u8; 32] = hasher.finalize().into();
     build_report_data(binding, user_nonce)
 }
@@ -310,6 +331,7 @@ mod tests {
                 vm_config: String::new(),
             },
             pubkey: "0xabcd".into(),
+            encryption_pubkey: Some("0xef01".into()),
             compose_hash: "feed".into(),
             app_compose: "{\"runner\":\"bash\"}".into(),
             report_data_version: Some(2),
@@ -338,7 +360,22 @@ mod tests {
         // no leftover top-level eventLog
         assert!(!s.contains("\"eventLog\""));
         assert!(s.contains("\"reportDataVersion\":2"));
+        assert!(s.contains("\"encryptionPubkey\":\"0xef01\""));
         assert!(!s.contains("mldsaPubkey"));
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "app_compose",
+                "composeHash",
+                "encryptionPubkey",
+                "pubkey",
+                "quote",
+                "reportDataVersion"
+            ]
+        );
     }
 
     #[test]
@@ -351,6 +388,7 @@ mod tests {
                 vm_config: String::new(),
             },
             pubkey: "0xabcd".into(),
+            encryption_pubkey: None,
             compose_hash: "feed".into(),
             app_compose: "{}".into(),
             report_data_version: None,
@@ -362,13 +400,15 @@ mod tests {
     }
 
     #[test]
-    fn report_data_v2_hashes_tag_and_mldsa_key_then_appends_nonce() {
+    fn report_data_v2_hashes_tag_and_both_keys_then_appends_nonce() {
         let ml = vec![0xcc; 2592];
+        let xw = vec![0xdd; 1216];
         let nonce: [u8; 32] = [0xbb; 32];
-        let data = build_report_data_v2(&ml, nonce);
+        let data = build_report_data_v2(&ml, &xw, nonce);
         let mut h = Sha256::new();
         h.update(b"vRPC-REPORTDATA-v2");
         h.update(&ml);
+        h.update(&xw);
         let expected: [u8; 32] = h.finalize().into();
         assert_eq!(&data[..32], &expected);
         assert!(data[32..].iter().all(|&b| b == 0xbb));
@@ -377,11 +417,25 @@ mod tests {
         with_ed.update(b"vRPC-REPORTDATA-v2");
         with_ed.update([0xaa; 32]);
         with_ed.update(&ml);
+        with_ed.update(&xw);
         let with_ed: [u8; 32] = with_ed.finalize().into();
         assert_ne!(
             &data[..32],
             &with_ed,
             "Ed25519 key must not be hashed into v2"
+        );
+    }
+
+    #[test]
+    fn report_data_v2_matches_go_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/confidential.json")).unwrap();
+        let r = &v["report_data_v2"][0];
+        let h = |k: &str| hex::decode(r[k].as_str().unwrap()).unwrap();
+        let nonce: [u8; 32] = h("user_nonce").try_into().unwrap();
+        assert_eq!(
+            build_report_data_v2(&h("mldsa_pubkey"), &h("xwing_pubkey"), nonce).to_vec(),
+            h("report_data")
         );
     }
 

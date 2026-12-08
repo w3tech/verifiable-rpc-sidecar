@@ -114,6 +114,13 @@ fn assert_signed(signer: &SigningState, headers: &HeaderMap, request: &[u8], res
         header_str(headers, "vrpc-signature-mldsa"),
         expected.mldsa_signature_b64()
     );
+    assert_eq!(
+        header_str(headers, "vrpc-pubkey-mldsa"),
+        format!(
+            "0x{}",
+            hex::encode(crate::signing::sha256(signer.mldsa_pubkey_bytes()))
+        )
+    );
 }
 
 #[tokio::test]
@@ -156,6 +163,7 @@ async fn forward_response_is_pinned() {
             "vrpc-timestamp",
             "vrpc-pubkey",
             "vrpc-signature-mldsa",
+            "vrpc-pubkey-mldsa",
         ]
     );
     let got = axum::body::to_bytes(resp.into_body(), usize::MAX)

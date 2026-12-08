@@ -7,7 +7,8 @@
 //!
 //! Covered: the test client against the Go vector, a sealed round trip,
 //! a batch, the batch limit, upstream timeouts on headers and on the body,
-//! the plaintext error plane and the content-free trace log.
+//! the plaintext error plane, the content-free trace log, and an X-Wing round
+//! trip with the key and signature checked against `/attestation?v=2`.
 //!
 //! Required env vars (panics with a clear message if missing):
 //!   DSTACK_SIMULATOR_BIN
@@ -20,11 +21,12 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    bhttp_request, confidential_info, confidential_pk_r, fetch_pubkey_from_attestation, get,
-    header_str, http_client, inner_response, open_confidential, post_confidential,
-    seal_confidential, spawn_sidecar, spawn_simulator, verify_signed_response, ConfidentialClient,
-    HttpResponse, MockResponse, MockUpstream, SidecarHandle, SidecarSpawn, SimulatorHandle,
-    StallingUpstream,
+    bhttp_request, confidential_info, confidential_pk_r, fetch_pubkey_from_attestation,
+    fetch_v2_keys_from_attestation, get, header_str, http_client, inner_response,
+    open_confidential, post_confidential, seal_confidential, seal_confidential_xwing,
+    spawn_sidecar, spawn_simulator, verify_mldsa_response, verify_signed_response,
+    ConfidentialClient, HttpResponse, MockResponse, MockUpstream, SidecarHandle, SidecarSpawn,
+    SimulatorHandle, StallingUpstream,
 };
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
@@ -211,6 +213,11 @@ async fn c1_sealed_round_trip_uses_the_attested_key() {
         header_str(&resp.headers, "vrpc-pubkey"),
         format!("0x{}", hex::encode(rig.pk))
     );
+    let keys = fetch_v2_keys_from_attestation(&rig.sidecar.base_url)
+        .await
+        .expect("v2 keys bound by REPORTDATA");
+    verify_mldsa_response(CHAIN_ID, &outer_req, &resp, &keys.mldsa)
+        .unwrap_or_else(|e| panic!("ML-DSA key id and signature: {e}"));
     let (status, fields, body) = inner_response(&open_confidential(&client, &resp.body));
     assert_eq!(status, 200);
     assert_eq!(
@@ -418,4 +425,58 @@ async fn c7_trace_logs_have_one_outcome_line_per_call_and_no_content() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn c8_xwing_round_trip_uses_the_v2_attested_keys() {
+    let upstream = MockUpstream::start().await;
+    let node_body = br#"{"jsonrpc":"2.0","id":1,"result":"0x5678"}"#;
+    upstream.set_response(MockResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: bytes::Bytes::from_static(node_body),
+    });
+    let rig = Rig::start(&upstream.url, vec![("RUST_LOG", "info")]).await;
+    let keys = fetch_v2_keys_from_attestation(&rig.sidecar.base_url)
+        .await
+        .expect("v2 keys bound by REPORTDATA");
+
+    let inner = bhttp_request(b"POST", b"/", JSON, ONE_CALL);
+    let (outer_req, client) = seal_confidential_xwing(&keys.xwing, &inner);
+    assert_eq!(outer_req.len(), 7 + 1120 + inner.len() + 16);
+    let resp = post_confidential(&http_client(), &rig.url(), outer_req.clone())
+        .await
+        .expect("post /confidential");
+
+    assert_sealed(&outer_req, &resp, 200, "1");
+    verify_mldsa_response(CHAIN_ID, &outer_req, &resp, &keys.mldsa)
+        .unwrap_or_else(|e| panic!("ML-DSA signature over the outer bytes: {e}"));
+    let (status, _, body) = inner_response(&open_confidential(&client, &resp.body));
+    assert_eq!(status, 200);
+    assert_eq!(body, node_body);
+    assert_eq!(upstream.received().len(), 1);
+    assert_eq!(upstream.received()[0].body.as_ref(), ONE_CALL);
+
+    let mut wrong_key = keys.xwing.clone();
+    wrong_key[0] ^= 0x01;
+    let (stale, _) = seal_confidential_xwing(&wrong_key, &inner);
+    let resp = post_confidential(&http_client(), &rig.url(), stale)
+        .await
+        .expect("post /confidential");
+    assert_eq!(resp.status.as_u16(), 400);
+    assert_eq!(resp.body.as_ref(), OHTTP_KEY_PROBLEM);
+    assert_eq!(upstream.received().len(), 1, "node not called again");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let kem_lines = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|l| l.contains("confidential call") && l.contains("x-wing"))
+            .count()
+    };
+    while kem_lines(&rig.sidecar.captured()) < 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(kem_lines(&rig.sidecar.captured()), 1);
 }

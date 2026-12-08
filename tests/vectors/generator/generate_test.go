@@ -16,6 +16,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/hpke"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -101,13 +102,40 @@ type provenance struct {
 	Randomness string `json:"randomness"`
 }
 
+type xwingKey struct {
+	Name string `json:"name"`
+	Seed string `json:"seed"`
+	Info string `json:"info"`
+	SkR  string `json:"skR"`
+	PkR  string `json:"pkR"`
+}
+
+type rejectedRequest struct {
+	Name                string `json:"name"`
+	EncapsulatedRequest string `json:"encapsulated_request"`
+}
+
+type reportDataV2 struct {
+	Name        string `json:"name"`
+	Seed        string `json:"seed"`
+	MldsaPubkey string `json:"mldsa_pubkey"`
+	XWingPubkey string `json:"xwing_pubkey"`
+	UserNonce   string `json:"user_nonce"`
+	ReportData  string `json:"report_data"`
+}
+
 type vectors struct {
-	Description    string           `json:"description"`
-	Suite          suite            `json:"suite"`
-	Provenance     provenance       `json:"provenance"`
-	KeyConversion  []keyConversion  `json:"key_conversion"`
-	Envelopes      []envelope       `json:"envelopes"`
-	PreDecapErrors []plaintextError `json:"pre_decapsulation_errors"`
+	Description    string            `json:"description"`
+	Suite          suite             `json:"suite"`
+	Provenance     provenance        `json:"provenance"`
+	KeyConversion  []keyConversion   `json:"key_conversion"`
+	Envelopes      []envelope        `json:"envelopes"`
+	PreDecapErrors []plaintextError  `json:"pre_decapsulation_errors"`
+	XWingSuite     suite             `json:"xwing_suite"`
+	XWingKeys      []xwingKey        `json:"xwing_key_derivation"`
+	XWingEnvelopes []envelope        `json:"xwing_envelopes"`
+	XWingRejected  []rejectedRequest `json:"xwing_rejected_requests"`
+	ReportDataV2   []reportDataV2    `json:"report_data_v2"`
 }
 
 var testSeed = []byte{
@@ -118,6 +146,22 @@ var testSeed = []byte{
 }
 
 var hdr = []byte{0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x02}
+
+var xwingHdr = []byte{0x01, 0x64, 0x7a, 0x00, 0x01, 0x00, 0x02}
+
+const (
+	xwingKeyInfo    = "vRPC X-Wing decapsulation key v1"
+	mldsaKeyInfo    = "vRPC ML-DSA-87 signing key v1"
+	reportDataV2Tag = "vRPC-REPORTDATA-v2"
+)
+
+func seedKey(t *testing.T, seed []byte, info string) []byte {
+	k, err := hkdf.Key(sha256.New, seed, nil, info, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
 
 // skR = clamp(SHA-512(seed)[0:32]), RFC 8032 §5.1.5 and RFC 7748 §5.
 func clampedScalar(seed []byte) []byte {
@@ -221,7 +265,11 @@ func generate(t *testing.T) []byte {
 		Fields: []field{{"content-type", "application/json"}},
 		Body:   `{"jsonrpc":"2.0","id":1,"result":"0x10"}`,
 	}
-	ok := sealEnvelope(t, xPriv, "post-json-rpc", req, res)
+	dhPriv, err := hpke.NewDHKEMPrivateKey(xPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := sealEnvelope(t, hdr, dhPriv, skR, "post-json-rpc", req, res)
 	badReq := innerRequest{
 		Method: "POST", Scheme: "https", Authority: "localhost", Path: "@evil.example/x",
 		Fields: []field{{"content-type", "application/json"}},
@@ -232,18 +280,42 @@ func generate(t *testing.T) []byte {
 		Fields: []field{{"content-type", "application/problem+json"}},
 		Body:   `{"type":"urn:vrpc:error:bad-request","title":"Bad request"}`,
 	}
-	bad := sealEnvelope(t, xPriv, "inner-error-bad-request", badReq, badRes)
+	bad := sealEnvelope(t, hdr, dhPriv, skR, "inner-error-bad-request", badReq, badRes)
 	bad.OuterStatus = 400
+
+	xwSkR := seedKey(t, testSeed, xwingKeyInfo)
+	xwPriv, err := hpke.MLKEM768X25519().NewPrivateKey(xwSkR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xwPkR := xwPriv.PublicKey().Bytes()
+	xwOk := sealEnvelope(t, xwingHdr, xwPriv, xwSkR, "xwing-post-json-rpc", req, res)
+	xwBad := sealEnvelope(t, xwingHdr, xwPriv, xwSkR, "xwing-inner-error-bad-request", badReq, badRes)
+	xwBad.OuterStatus = 400
+
+	mldsaKey, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seedKey(t, testSeed, mldsaKeyInfo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsaPub := mldsaKey.PublicKey().Bytes()
+	userNonce := bytes.Repeat([]byte{0xcd}, 32)
+	binding := sha256.New()
+	binding.Write([]byte(reportDataV2Tag))
+	binding.Write(mldsaPub)
+	binding.Write(xwPkR)
+	reportData := append(binding.Sum(nil), userNonce...)
 
 	h := hex.EncodeToString
 	v := vectors{
 		Description: "Known-answer vectors for Ankr Confidential RPC (POST /confidential): " +
 			"key conversion, encapsulated requests and responses including one encrypted inner error, " +
-			"and the plaintext errors returned before decapsulation. " +
+			"and the plaintext errors returned before decapsulation; " +
+			"the same for the X-Wing (MLKEM768-X25519) suite with requests it must reject, " +
+			"and the /attestation?v=2 REPORTDATA. " +
 			"Byte strings are lowercase hex without a 0x prefix.",
 		Suite: suite{KeyID: 0, KemID: 0x0020, KdfID: 0x0001, AeadID: 0x0002},
 		Provenance: provenance{
-			Generator:  "tests/vectors/generator: Go standard library (crypto/ed25519, crypto/ecdh, crypto/hpke, crypto/hkdf, crypto/aes, crypto/cipher)",
+			Generator:  "tests/vectors/generator: Go standard library (crypto/ed25519, crypto/ecdh, crypto/hpke, crypto/mldsa, crypto/hkdf, crypto/aes, crypto/cipher)",
 			GoVersion:  runtime.Version(),
 			Randomness: "testing/cryptotest.SetGlobalRandom, seed 1",
 		},
@@ -259,6 +331,16 @@ func generate(t *testing.T) []byte {
 			{Name: "request-too-large", Status: 413, Body: ""},
 			{Name: "method-not-allowed", Status: 405, Body: ""},
 		},
+		XWingSuite: suite{KeyID: 1, KemID: 0x647a, KdfID: 0x0001, AeadID: 0x0002},
+		XWingKeys: []xwingKey{{
+			Name: "test-seed", Seed: h(testSeed), Info: xwingKeyInfo, SkR: h(xwSkR), PkR: h(xwPkR),
+		}},
+		XWingEnvelopes: []envelope{xwOk, xwBad},
+		XWingRejected:  rejectedXWingRequests(t, xwOk, ok),
+		ReportDataV2: []reportDataV2{{
+			Name: "test-seed", Seed: h(testSeed), MldsaPubkey: h(mldsaPub), XWingPubkey: h(xwPkR),
+			UserNonce: h(userNonce), ReportData: h(reportData),
+		}},
 	}
 	out, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -267,18 +349,13 @@ func generate(t *testing.T) []byte {
 	return append(out, '\n')
 }
 
-func sealEnvelope(t *testing.T, xPriv *ecdh.PrivateKey, name string, req innerRequest, res innerResponse) envelope {
-	skR := xPriv.Bytes()
-	pkR := xPriv.PublicKey().Bytes()
+func sealEnvelope(t *testing.T, hdr []byte, sk hpke.PrivateKey, skR []byte, name string, req innerRequest, res innerResponse) envelope {
+	pkR := sk.PublicKey().Bytes()
 	bhttpReq := encodeRequest(req)
 	bhttpRes := encodeResponse(res)
 
 	info := append([]byte("message/bhttp request\x00"), hdr...)
-	pk, err := hpke.NewDHKEMPublicKey(xPriv.PublicKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	enc, sender, err := hpke.NewSender(pk, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
+	enc, sender, err := hpke.NewSender(sk.PublicKey(), hpke.HKDFSHA256(), hpke.AES256GCM(), info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,10 +369,6 @@ func sealEnvelope(t *testing.T, xPriv *ecdh.PrivateKey, name string, req innerRe
 		t.Fatal(err)
 	}
 
-	sk, err := hpke.NewDHKEMPrivateKey(xPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
 	recipient, err := hpke.NewRecipient(enc, sk, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
 	if err != nil {
 		t.Fatal(err)
@@ -340,6 +413,35 @@ func sealEnvelope(t *testing.T, xPriv *ecdh.PrivateKey, name string, req innerRe
 		Response: res, BhttpResponse: h(bhttpRes), ResponseNonce: h(responseNonce),
 		AeadKey: h(aeadKey), AeadNonce: h(aeadNonce), EncapsulatedResponse: h(encapsulatedRes),
 	}
+}
+
+// Requests the X-Wing suite must refuse before or at decapsulation.
+func rejectedXWingRequests(t *testing.T, xw, x25519 envelope) []rejectedRequest {
+	good := unhex(t, xw.EncapsulatedRequest)
+	body := good[len(xwingHdr):]
+	withHdr := func(hdr ...byte) string {
+		return hex.EncodeToString(append(append([]byte{}, hdr...), body...))
+	}
+	flipped := append([]byte{}, good...)
+	flipped[len(xwingHdr)+100] ^= 0x01
+	x25519Body := unhex(t, x25519.EncapsulatedRequest)[len(hdr):]
+	return []rejectedRequest{
+		{"x25519-header", withHdr(0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x02)},
+		{"key-id-0", withHdr(0x00, 0x64, 0x7a, 0x00, 0x01, 0x00, 0x02)},
+		{"kdf-hkdf-sha512", withHdr(0x01, 0x64, 0x7a, 0x00, 0x03, 0x00, 0x02)},
+		{"aead-aes-128-gcm", withHdr(0x01, 0x64, 0x7a, 0x00, 0x01, 0x00, 0x01)},
+		{"truncated-enc", hex.EncodeToString(good[:len(xwingHdr)+1119])},
+		{"enc-bit-flip", hex.EncodeToString(flipped)},
+		{"x25519-request-under-xwing-header", hex.EncodeToString(append(append([]byte{}, xwingHdr...), x25519Body...))},
+	}
+}
+
+func unhex(t *testing.T, s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func TestConfidentialVectors(t *testing.T) {

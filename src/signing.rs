@@ -55,6 +55,8 @@ pub const TIMESTAMP_OFFSET: usize = 96;
 
 /// HKDF `info` that derives the ML-DSA-87 seed from the dstack seed.
 pub const MLDSA_KEY_INFO: &[u8] = b"vRPC ML-DSA-87 signing key v1";
+/// HKDF-SHA256 info deriving the X-Wing decapsulation key from the dstack seed.
+pub const XWING_KEY_INFO: &[u8] = b"vRPC X-Wing decapsulation key v1";
 /// FIPS 204 ML-DSA-87 sizes.
 pub const MLDSA87_PUBKEY_LEN: usize = 2592;
 pub const MLDSA87_SIGNATURE_LEN: usize = 4627;
@@ -100,7 +102,12 @@ struct SigningInner {
     mldsa_key: ml_dsa::SigningKey<MlDsa87>,
     /// Encoded ML-DSA-87 public key, served by `/attestation`.
     mldsa_pubkey: Vec<u8>,
+    /// `0x` + hex of `sha256(mldsa_pubkey)`, the `vRPC-Pubkey-MLDSA` value.
+    mldsa_pubkey_hash_hex: String,
     kem_secret: Zeroizing<[u8; 32]>,
+    xwing_key: envelope::XWingKey,
+    /// Encoded X-Wing public key, served by `/attestation?v=2`.
+    xwing_pubkey: Vec<u8>,
     chain_id: String,
     /// `sha256(utf8(chain_id))` resolved once at construction — the sign path
     /// does zero per-request chain-id hashing.
@@ -122,6 +129,8 @@ pub struct SignedResponse {
     /// from `SigningInner::pubkey_hex`. Lets the proxy emit `vRPC-Pubkey`
     /// without re-rendering 32 bytes on every signed response.
     pub pubkey_hex: String,
+    /// Cached `vRPC-Pubkey-MLDSA` value: `0x` + hex of `sha256(mldsa_pubkey)`.
+    pub mldsa_pubkey_hash_hex: String,
 }
 
 impl SignedResponse {
@@ -137,6 +146,10 @@ impl SignedResponse {
 
     pub fn pubkey_hex(&self) -> &str {
         &self.pubkey_hex
+    }
+
+    pub fn mldsa_pubkey_hash_hex(&self) -> &str {
+        &self.mldsa_pubkey_hash_hex
     }
 }
 
@@ -155,18 +168,24 @@ impl SigningState {
         let mldsa_key = derive_mldsa_key(seed)?;
         let mldsa_pubkey = mldsa_key.as_ref().encode().to_vec();
         let kem_secret = derive_kem_secret(&signing_key);
+        let xwing_key = derive_xwing_key(seed)?;
+        let xwing_pubkey = xwing_key.public_key();
         check_kem_key(
             &kem_secret,
             &signing_key.verifying_key().to_montgomery().to_bytes(),
         )?;
         let pubkey_hex = prefixed_hex(signing_key.verifying_key().as_bytes());
+        let mldsa_pubkey_hash_hex = prefixed_hex(&sha256(&mldsa_pubkey));
         let chain_id_hash = sha256(chain_id.as_bytes());
         Ok(Self {
             inner: Arc::new(SigningInner {
                 signing_key,
                 mldsa_key,
                 mldsa_pubkey,
+                mldsa_pubkey_hash_hex,
                 kem_secret,
+                xwing_key,
+                xwing_pubkey,
                 chain_id,
                 chain_id_hash,
                 pubkey_hex,
@@ -193,7 +212,7 @@ impl SigningState {
         &self,
         body: &[u8],
     ) -> std::result::Result<(Vec<u8>, envelope::ResponseContext), envelope::EnvelopeError> {
-        envelope::open_request(&self.inner.kem_secret, body)
+        envelope::open_request(&self.inner.kem_secret, &self.inner.xwing_key, body)
     }
 
     pub fn pubkey_bytes(&self) -> [u8; 32] {
@@ -207,6 +226,16 @@ impl SigningState {
     /// Encoded ML-DSA-87 public key (`MLDSA87_PUBKEY_LEN` bytes).
     pub fn mldsa_pubkey_bytes(&self) -> &[u8] {
         &self.inner.mldsa_pubkey
+    }
+
+    /// `0x` + hex of `sha256(mldsa_pubkey)`: names the ML-DSA key, proves nothing.
+    pub fn mldsa_pubkey_hash_hex(&self) -> &str {
+        &self.inner.mldsa_pubkey_hash_hex
+    }
+
+    /// Encoded X-Wing public key (`envelope::XWING_PUBKEY_LEN` bytes).
+    pub fn xwing_pubkey_bytes(&self) -> &[u8] {
+        &self.inner.xwing_pubkey
     }
 
     pub fn chain_id(&self) -> &str {
@@ -255,6 +284,7 @@ impl SigningState {
             timestamp_ms,
             pubkey: self.pubkey_bytes(),
             pubkey_hex: self.inner.pubkey_hex.clone(),
+            mldsa_pubkey_hash_hex: self.inner.mldsa_pubkey_hash_hex.clone(),
         })
     }
 }
@@ -300,6 +330,14 @@ fn derive_mldsa_key(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<ml_dsa::SigningKey
         return Err(anyhow!("ML-DSA-87 public key has an unexpected length"));
     }
     Ok(key)
+}
+
+fn derive_xwing_key(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<envelope::XWingKey> {
+    let mut xwing_seed = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, seed)
+        .expand(XWING_KEY_INFO, xwing_seed.as_mut())
+        .map_err(|_| anyhow!("HKDF expand for the X-Wing seed failed"))?;
+    envelope::XWingKey::from_seed(&xwing_seed).map_err(|_| anyhow!("X-Wing key rejected"))
 }
 
 // skR = clamp(SHA-512(seed)[0:32]), as libsodium's crypto_sign_ed25519_sk_to_curve25519.
@@ -409,6 +447,19 @@ mod tests {
             hex::encode(sha256(state.mldsa_pubkey_bytes())),
             "972966a18c76f6fc7e00c8f351d32a2ee9ee2bb5121b80a1880f256e8f0c0942"
         );
+    }
+
+    #[test]
+    fn mldsa_pubkey_hash_is_cached_on_signed_responses() {
+        let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        let expected = "0x972966a18c76f6fc7e00c8f351d32a2ee9ee2bb5121b80a1880f256e8f0c0942";
+        assert_eq!(state.mldsa_pubkey_hash_hex(), expected);
+        assert_eq!(
+            state.mldsa_pubkey_hash_hex(),
+            prefixed_hex(&sha256(state.mldsa_pubkey_bytes()))
+        );
+        let signed = state.sign_with_timestamp(b"q", b"r", 7).unwrap();
+        assert_eq!(signed.mldsa_pubkey_hash_hex(), expected);
     }
 
     #[test]
@@ -724,6 +775,44 @@ mod tests {
         let raw = Zeroizing::new(SigningKey::from_bytes(&TEST_SEED).to_scalar_bytes());
         assert_ne!(raw[31] & 0x80, 0);
         assert_eq!(envelope::public_key(&raw).unwrap(), pk);
+    }
+
+    #[test]
+    fn xwing_key_derivation_is_pinned() {
+        // Pins HKDF-SHA256(seed, info = XWING_KEY_INFO) as the X-Wing private key:
+        // a change here re-keys every deployed node.
+        let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        assert_eq!(state.xwing_pubkey_bytes().len(), envelope::XWING_PUBKEY_LEN);
+        assert_eq!(
+            hex::encode(sha256(state.xwing_pubkey_bytes())),
+            "4ee9b03b5cdd6d84c87bdb63bfb468245feb462485037a4d857f1de275bfcbaf"
+        );
+    }
+
+    #[test]
+    fn seed_derived_keys_match_go_vectors() {
+        let v = vectors();
+        let k = &v["xwing_key_derivation"][0];
+        assert_eq!(hex::encode(TEST_SEED), k["seed"]);
+        assert_eq!(k["info"].as_str().unwrap().as_bytes(), XWING_KEY_INFO);
+        let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        assert_eq!(hex::encode(state.xwing_pubkey_bytes()), k["pkR"]);
+        let r = &v["report_data_v2"][0];
+        assert_eq!(hex::encode(TEST_SEED), r["seed"]);
+        assert_eq!(hex::encode(state.mldsa_pubkey_bytes()), r["mldsa_pubkey"]);
+        assert_eq!(hex::encode(state.xwing_pubkey_bytes()), r["xwing_pubkey"]);
+
+        for e in v["xwing_envelopes"].as_array().unwrap() {
+            let s = |k: &str| hex::decode(e[k].as_str().unwrap()).unwrap();
+            let (pt, ctx) = state.open_request(&s("encapsulated_request")).unwrap();
+            assert_eq!(ctx.kem(), envelope::KemKind::XWing);
+            assert_eq!(pt, s("bhttp_request"));
+            let nonce: [u8; envelope::RESPONSE_NONCE_LEN] = s("response_nonce").try_into().unwrap();
+            assert_eq!(
+                ctx.seal(&nonce, &s("bhttp_response")).ok(),
+                Some(s("encapsulated_response"))
+            );
+        }
     }
 
     #[test]
