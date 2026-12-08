@@ -115,6 +115,7 @@ async fn bootstrap_tdx_identity(
     let attestation = AttestationState::bootstrap(
         dstack,
         signing.pubkey_bytes(),
+        signing.mldsa_pubkey_bytes().to_vec(),
         config.allow_empty_compose_hash,
     )
     .await
