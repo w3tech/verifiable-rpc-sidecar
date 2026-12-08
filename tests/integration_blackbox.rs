@@ -134,6 +134,59 @@ async fn bb3_attestation_valid_nonce() {
     }
 }
 
+/// BB3b — `/attestation?v=2` binds SHA-256(tag || ed25519 || ml-dsa-65) into
+/// REPORTDATA[0..32]; `v=1` and no `v` keep the Ed25519 pubkey there; any
+/// other `v` is a 400.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn bb3b_attestation_v2_binds_both_keys() {
+    use sha2::{Digest, Sha256};
+    let acq = acquire_blackbox_sidecar().await;
+    let s = acq.as_ref();
+    let client = http_client();
+    let nonce = "cd".repeat(32);
+    let r = get(
+        &client,
+        &format!("{}/attestation?nonce={nonce}&v=2", s.base_url),
+    )
+    .await
+    .expect("v2");
+    assert_eq!(r.status.as_u16(), 200);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["reportDataVersion"], 2);
+    let ed = decode_hex_0x(v["pubkey"].as_str().unwrap());
+    let ml = decode_hex_0x(v["mldsaPubkey"].as_str().unwrap());
+    assert_eq!(ml.len(), 1952, "ML-DSA-65 pubkey is 1952 bytes");
+    let mut h = Sha256::new();
+    h.update(b"vRPC-REPORTDATA-v2");
+    h.update(&ed);
+    h.update(&ml);
+    let expected = format!("{}{nonce}", hex::encode(h.finalize()));
+    assert_eq!(v["quote"]["report_data"].as_str().unwrap(), expected);
+
+    let r1 = get(
+        &client,
+        &format!("{}/attestation?nonce={nonce}&v=1", s.base_url),
+    )
+    .await
+    .expect("v1");
+    let v1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+    assert_eq!(v1["reportDataVersion"], 1);
+    assert_eq!(v1["mldsaPubkey"], v["mldsaPubkey"]);
+    assert_eq!(
+        v1["quote"]["report_data"].as_str().unwrap(),
+        format!("{}{nonce}", hex::encode(&ed))
+    );
+
+    let bad = get(
+        &client,
+        &format!("{}/attestation?nonce={nonce}&v=3", s.base_url),
+    )
+    .await
+    .expect("v3");
+    assert_eq!(bad.status.as_u16(), 400);
+}
+
 /// BB4 — Two different nonces → two different `quote` bytes (no caching).
 #[tokio::test(flavor = "multi_thread")]
 #[serial]

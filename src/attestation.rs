@@ -9,8 +9,14 @@
 //! cached quote: a TDX quote is not a thing the enclave "has", it is a
 //! thing it produces against given REPORTDATA.
 //!
-//! REPORTDATA = `signing_pubkey (32B) || user_nonce (32B)` — the
-//! signing pubkey is always bound into the quote.
+//! REPORTDATA v1 (default, `?v=1` or no `v`) =
+//! `signing_pubkey (32B) || user_nonce (32B)` — the Ed25519 signing pubkey is
+//! always bound into the quote.
+//!
+//! REPORTDATA v2 (`?v=2`) =
+//! `SHA-256("vRPC-REPORTDATA-v2" || ed25519_pubkey (32B) || mldsa65_pubkey (1952B)) || user_nonce (32B)`
+//! — binds the ML-DSA-65 key too, for clients that verify both signatures.
+//! Any other `v` → `400 Bad Request`.
 //!
 //! The caller MUST supply a 32-byte nonce as `?nonce=<hex>`. Missing or
 //! malformed nonce → `400 Bad Request`.
@@ -26,12 +32,32 @@ use serde::{Deserialize, Serialize};
 
 use dstack_sdk::dstack_client::{DstackClient, GetQuoteResponse};
 
+use sha2::{Digest, Sha256};
+
 use crate::server::AppState;
 use crate::util::prefixed_hex;
 
 pub const REPORT_DATA_LEN: usize = 64;
 pub const REPORT_DATA_PUBKEY_OFFSET: usize = 0;
 pub const REPORT_DATA_NONCE_OFFSET: usize = 32;
+/// Domain tag hashed in front of both public keys in REPORTDATA v2.
+pub const REPORT_DATA_V2_TAG: &[u8] = b"vRPC-REPORTDATA-v2";
+
+/// Which REPORTDATA layout a quote is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportDataVersion {
+    V1,
+    V2,
+}
+
+impl ReportDataVersion {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AttestationState {
@@ -41,6 +67,8 @@ pub struct AttestationState {
 struct AttestationInner {
     dstack: DstackClient,
     signing_pubkey: [u8; 32],
+    mldsa_pubkey: Vec<u8>,
+    mldsa_pubkey_hex: String,
     compose_hash: String,
     app_compose: String,
     info_json: Bytes,
@@ -59,11 +87,18 @@ pub struct AttestationResponse {
     pub compose_hash: String,
     /// Raw `app-compose.json` text — the preimage of `composeHash`.
     pub app_compose: String,
+    /// ML-DSA-65 signing pubkey (1952 raw bytes), hex-encoded, `0x`-prefixed.
+    #[serde(rename = "mldsaPubkey")]
+    pub mldsa_pubkey: String,
+    /// REPORTDATA layout this quote is bound to: 1 or 2.
+    #[serde(rename = "reportDataVersion")]
+    pub report_data_version: u8,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AttestationQuery {
     pub nonce: Option<String>,
+    pub v: Option<String>,
 }
 
 impl AttestationState {
@@ -79,6 +114,7 @@ impl AttestationState {
     pub async fn bootstrap(
         dstack: DstackClient,
         signing_pubkey: [u8; 32],
+        mldsa_pubkey: Vec<u8>,
         allow_empty_compose_hash: bool,
     ) -> Result<Self> {
         let info = dstack.info().await.context("dstack info")?;
@@ -89,6 +125,8 @@ impl AttestationState {
             inner: Arc::new(AttestationInner {
                 dstack,
                 signing_pubkey,
+                mldsa_pubkey_hex: prefixed_hex(&mldsa_pubkey),
+                mldsa_pubkey,
                 compose_hash,
                 app_compose,
                 info_json,
@@ -102,6 +140,8 @@ impl AttestationState {
             inner: Arc::new(AttestationInner {
                 dstack: DstackClient::new(Some("/nonexistent/dstack.sock")),
                 signing_pubkey,
+                mldsa_pubkey: Vec::new(),
+                mldsa_pubkey_hex: String::new(),
                 compose_hash: String::new(),
                 app_compose: String::new(),
                 info_json: Bytes::from_static(b"{}"),
@@ -117,10 +157,19 @@ impl AttestationState {
         self.inner.info_json.clone()
     }
 
-    /// Fetch a TDX quote bound to `REPORTDATA = signing_pubkey || nonce`.
+    /// Fetch a TDX quote bound to the REPORTDATA layout `version` selects.
     /// Every call hits dstack — no caching.
-    pub async fn get(&self, nonce: [u8; 32]) -> Result<AttestationResponse> {
-        let report_data = build_report_data(self.inner.signing_pubkey, nonce);
+    pub async fn get(
+        &self,
+        nonce: [u8; 32],
+        version: ReportDataVersion,
+    ) -> Result<AttestationResponse> {
+        let report_data = match version {
+            ReportDataVersion::V1 => build_report_data(self.inner.signing_pubkey, nonce),
+            ReportDataVersion::V2 => {
+                build_report_data_v2(self.inner.signing_pubkey, &self.inner.mldsa_pubkey, nonce)
+            }
+        };
         let quote = self
             .inner
             .dstack
@@ -132,6 +181,8 @@ impl AttestationState {
             pubkey: prefixed_hex(&self.inner.signing_pubkey),
             compose_hash: self.inner.compose_hash.clone(),
             app_compose: self.inner.app_compose.clone(),
+            mldsa_pubkey: self.inner.mldsa_pubkey_hex.clone(),
+            report_data_version: version.as_u8(),
         })
     }
 }
@@ -166,14 +217,30 @@ pub fn build_report_data(signing_pubkey: [u8; 32], user_nonce: [u8; 32]) -> [u8;
     out
 }
 
+/// Build REPORTDATA v2: `SHA-256(tag || ed25519_pubkey || mldsa_pubkey)`
+/// followed by the 32B caller-supplied nonce. Both keys are bound into the quote.
+pub fn build_report_data_v2(
+    signing_pubkey: [u8; 32],
+    mldsa_pubkey: &[u8],
+    user_nonce: [u8; 32],
+) -> [u8; REPORT_DATA_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(REPORT_DATA_V2_TAG);
+    hasher.update(signing_pubkey);
+    hasher.update(mldsa_pubkey);
+    let binding: [u8; 32] = hasher.finalize().into();
+    build_report_data(binding, user_nonce)
+}
+
 pub async fn attestation_handler(
     State(state): State<AppState>,
     Query(query): Query<AttestationQuery>,
 ) -> Result<Json<AttestationResponse>, (StatusCode, String)> {
     let nonce = extract_nonce(&query).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let version = extract_version(&query).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     state
         .attestation
-        .get(nonce)
+        .get(nonce, version)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
@@ -194,6 +261,16 @@ pub fn extract_nonce(query: &AttestationQuery) -> Result<[u8; 32]> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("missing required ?nonce=<32B hex>"))?;
     parse_user_nonce(raw)
+}
+
+/// Reads the optional REPORTDATA version from `?v=`: absent or `1` → v1,
+/// `2` → v2, anything else is an error.
+pub fn extract_version(query: &AttestationQuery) -> Result<ReportDataVersion> {
+    match query.v.as_deref() {
+        None | Some("1") => Ok(ReportDataVersion::V1),
+        Some("2") => Ok(ReportDataVersion::V2),
+        Some(other) => Err(anyhow::anyhow!("unsupported ?v={other:?}: expected 1 or 2")),
+    }
 }
 
 /// Parse a hex-encoded 32-byte user nonce (with or without `0x` prefix).
@@ -237,6 +314,8 @@ mod tests {
             pubkey: "0xabcd".into(),
             compose_hash: "feed".into(),
             app_compose: "{\"runner\":\"bash\"}".into(),
+            mldsa_pubkey: "0x1234".into(),
+            report_data_version: 2,
         };
         let s = serde_json::to_string(&r).unwrap();
         // quote is the SDK object, nested, with bare-hex (no 0x prefix)
@@ -261,6 +340,45 @@ mod tests {
         assert!(!s.contains("\"appCompose\""));
         // no leftover top-level eventLog
         assert!(!s.contains("\"eventLog\""));
+        // post-quantum fields, camelCase
+        assert!(s.contains("\"mldsaPubkey\":\"0x1234\""));
+        assert!(s.contains("\"reportDataVersion\":2"));
+    }
+
+    #[test]
+    fn report_data_v2_hashes_tag_and_both_keys_then_appends_nonce() {
+        let ed: [u8; 32] = [0xaa; 32];
+        let ml = vec![0xcc; 1952];
+        let nonce: [u8; 32] = [0xbb; 32];
+        let data = build_report_data_v2(ed, &ml, nonce);
+        let mut h = Sha256::new();
+        h.update(b"vRPC-REPORTDATA-v2");
+        h.update(ed);
+        h.update(&ml);
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(&data[..32], &expected);
+        assert!(data[32..].iter().all(|&b| b == 0xbb));
+        assert_ne!(&data[..32], &build_report_data(ed, nonce)[..32]);
+    }
+
+    #[test]
+    fn extract_version_defaults_to_v1_and_rejects_unknown() {
+        let q = |v: Option<&str>| AttestationQuery {
+            nonce: None,
+            v: v.map(str::to_owned),
+        };
+        assert_eq!(extract_version(&q(None)).unwrap(), ReportDataVersion::V1);
+        assert_eq!(
+            extract_version(&q(Some("1"))).unwrap(),
+            ReportDataVersion::V1
+        );
+        assert_eq!(
+            extract_version(&q(Some("2"))).unwrap(),
+            ReportDataVersion::V2
+        );
+        for bad in ["0", "3", "", "v2", "2 "] {
+            assert!(extract_version(&q(Some(bad))).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -292,6 +410,7 @@ mod tests {
         let nonce_hex = format!("0x{}", "ab".repeat(32));
         let parsed = extract_nonce(&AttestationQuery {
             nonce: Some(nonce_hex),
+            v: None,
         })
         .unwrap();
         assert_eq!(parsed, [0xab; 32]);
@@ -301,6 +420,7 @@ mod tests {
     fn extract_nonce_propagates_parse_error_for_bad_hex() {
         let err = extract_nonce(&AttestationQuery {
             nonce: Some("zz".repeat(32)),
+            v: None,
         });
         assert!(err.is_err());
     }
@@ -309,6 +429,7 @@ mod tests {
     fn extract_nonce_propagates_parse_error_for_wrong_length() {
         let err = extract_nonce(&AttestationQuery {
             nonce: Some("0xab".into()),
+            v: None,
         });
         assert!(err.is_err());
     }
@@ -319,6 +440,7 @@ mod tests {
         // and must fail the length check (0 bytes != 32).
         let err = extract_nonce(&AttestationQuery {
             nonce: Some(String::new()),
+            v: None,
         });
         assert!(err.is_err(), "empty nonce value must be rejected");
     }

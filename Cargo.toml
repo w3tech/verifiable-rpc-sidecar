@@ -1,6 +1,6 @@
 [package]
 name = "rpc-attest-sidecar"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 description = "Verifiable RPC sidecar — signs every HTTP response with a TDX-attested key"
 repository = "https://github.com/w3tech/verifiable-rpc-sidecar"
@@ -20,6 +20,7 @@ path = "src/main.rs"
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 anyhow = "1"
 axum = "0.8"
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 bhttp = { version = "=0.8.0", default-features = false }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -35,6 +36,7 @@ httparse = "1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-tokio"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

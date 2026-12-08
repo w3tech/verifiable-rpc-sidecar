@@ -103,11 +103,16 @@ fn assert_signed(signer: &SigningState, headers: &HeaderMap, request: &[u8], res
         .parse()
         .expect("numeric timestamp");
     assert_eq!(header_str(headers, "vrpc-pubkey"), signer.pubkey_hex());
+    let expected = signer
+        .sign_with_timestamp(request, response, ts)
+        .expect("sign");
     assert_eq!(
         header_str(headers, "vrpc-signature"),
-        signer
-            .sign_with_timestamp(request, response, ts)
-            .signature_hex()
+        expected.signature_hex()
+    );
+    assert_eq!(
+        header_str(headers, "vrpc-signature-mldsa65"),
+        expected.mldsa_signature_b64()
     );
 }
 
@@ -150,6 +155,7 @@ async fn forward_response_is_pinned() {
             "vrpc-signature",
             "vrpc-timestamp",
             "vrpc-pubkey",
+            "vrpc-signature-mldsa65",
         ]
     );
     let got = axum::body::to_bytes(resp.into_body(), usize::MAX)

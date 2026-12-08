@@ -1004,10 +1004,11 @@ async fn node_response_is_reduced_to_status_content_type_and_body() {
             "vrpc-batch-size",
             "vrpc-pubkey",
             "vrpc-signature",
+            "vrpc-signature-mldsa65",
             "vrpc-timestamp"
         ]
     );
-    assert_eq!(x.headers.len(), 5);
+    assert_eq!(x.headers.len(), 6);
 }
 
 #[tokio::test]
@@ -1477,6 +1478,7 @@ mod router {
                 "vrpc-batch-size",
                 "vrpc-pubkey",
                 "vrpc-signature",
+                "vrpc-signature-mldsa65",
                 "vrpc-timestamp"
             ]
         );
@@ -1630,11 +1632,13 @@ mod router {
             let ts: u64 = header(&headers, "vrpc-timestamp")
                 .parse()
                 .expect("numeric timestamp");
+            let expected = signer()
+                .sign_with_timestamp(&outer_req, &body, ts)
+                .expect("sign");
+            assert_eq!(header(&headers, "vrpc-signature"), expected.signature_hex());
             assert_eq!(
-                header(&headers, "vrpc-signature"),
-                signer()
-                    .sign_with_timestamp(&outer_req, &body, ts)
-                    .signature_hex()
+                header(&headers, "vrpc-signature-mldsa65"),
+                expected.mldsa_signature_b64()
             );
         }
     }

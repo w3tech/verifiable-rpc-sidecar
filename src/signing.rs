@@ -26,14 +26,22 @@
 //! cryptographically excluded. Including the chain id in the key path is a
 //! deferred design question, not needed for this guarantee.
 //!
-//! `SigningState` holds the Ed25519 keypair derived from dstack-KMS at boot.
-//! `ZeroizeOnDrop` on the inner key clears the secret when the last `Arc`
+//! `SigningState` holds the Ed25519 keypair derived from dstack-KMS at boot,
+//! and an ML-DSA-65 (FIPS 204) keypair derived from the same 32-byte seed:
+//! `xi = HKDF-SHA256(ikm = seed, salt = empty, info = MLDSA_KEY_INFO)`, then
+//! `ML-DSA.KeyGen_internal(xi)`. Both keys sign the same 104-byte pre-image;
+//! ML-DSA uses the deterministic variant with an empty context string.
+//! `ZeroizeOnDrop` on the inner keys clears the secrets when the last `Arc`
 //! reference drops (e.g. when the server exits graceful shutdown).
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey, SECRET_KEY_LENGTH};
+use hkdf::Hkdf;
+use ml_dsa::{MlDsa65, B32};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -44,6 +52,12 @@ pub const PRE_IMAGE_LEN: usize = 104;
 pub const REQ_HASH_OFFSET: usize = 32;
 pub const RESP_HASH_OFFSET: usize = 64;
 pub const TIMESTAMP_OFFSET: usize = 96;
+
+/// HKDF `info` that derives the ML-DSA-65 seed from the dstack seed.
+pub const MLDSA_KEY_INFO: &[u8] = b"vRPC ML-DSA-65 signing key v1";
+/// FIPS 204 ML-DSA-65 sizes.
+pub const MLDSA65_PUBKEY_LEN: usize = 1952;
+pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
 
 /// Maximum byte length accepted for a chain id.
 const CHAIN_ID_MAX_LEN: usize = 64;
@@ -83,6 +97,9 @@ pub struct SigningState {
 
 struct SigningInner {
     signing_key: SigningKey,
+    mldsa_key: ml_dsa::SigningKey<MlDsa65>,
+    /// Encoded ML-DSA-65 public key, served by `/attestation`.
+    mldsa_pubkey: Vec<u8>,
     kem_secret: Zeroizing<[u8; 32]>,
     chain_id: String,
     /// `sha256(utf8(chain_id))` resolved once at construction — the sign path
@@ -97,6 +114,8 @@ struct SigningInner {
 #[derive(Debug, Clone)]
 pub struct SignedResponse {
     pub signature: [u8; 64],
+    /// ML-DSA-65 signature over the same pre-image, `MLDSA65_SIGNATURE_LEN` bytes.
+    pub mldsa_signature: Vec<u8>,
     pub timestamp_ms: u64,
     pub pubkey: [u8; 32],
     /// Cached `0x`-prefixed pubkey hex string, populated by `SigningState::sign`
@@ -108,6 +127,12 @@ pub struct SignedResponse {
 impl SignedResponse {
     pub fn signature_hex(&self) -> String {
         prefixed_hex(&self.signature)
+    }
+
+    /// Standard base64 with padding (RFC 4648 section 4) for the
+    /// `vRPC-Signature-MLDSA65` header: 4412 chars, a third smaller than hex.
+    pub fn mldsa_signature_b64(&self) -> String {
+        BASE64.encode(&self.mldsa_signature)
     }
 
     pub fn pubkey_hex(&self) -> &str {
@@ -127,6 +152,8 @@ impl SigningState {
 
     fn from_seed_ref(seed: &[u8; SECRET_KEY_LENGTH], chain_id: String) -> Result<Self> {
         let signing_key = SigningKey::from_bytes(seed);
+        let mldsa_key = derive_mldsa_key(seed)?;
+        let mldsa_pubkey = mldsa_key.as_ref().encode().to_vec();
         let kem_secret = derive_kem_secret(&signing_key);
         check_kem_key(
             &kem_secret,
@@ -137,6 +164,8 @@ impl SigningState {
         Ok(Self {
             inner: Arc::new(SigningInner {
                 signing_key,
+                mldsa_key,
+                mldsa_pubkey,
                 kem_secret,
                 chain_id,
                 chain_id_hash,
@@ -175,6 +204,11 @@ impl SigningState {
         &self.inner.pubkey_hex
     }
 
+    /// Encoded ML-DSA-65 public key (`MLDSA65_PUBKEY_LEN` bytes).
+    pub fn mldsa_pubkey_bytes(&self) -> &[u8] {
+        &self.inner.mldsa_pubkey
+    }
+
     pub fn chain_id(&self) -> &str {
         &self.inner.chain_id
     }
@@ -184,11 +218,12 @@ impl SigningState {
     /// enforcement lives in the verifier SDK.
     ///
     /// Returns `Err` if the system clock is unusable (before UNIX_EPOCH or past
-    /// year 2554). Refusing to sign is preferred over emitting a signed
+    /// year 2554), or if ML-DSA signing fails (its rejection loop is bounded;
+    /// failure is not expected in practice). Refusing to sign is preferred over emitting a signed
     /// `vRPC-Timestamp: 0` header that bypasses client-side replay windows.
     pub fn sign(&self, request_body: &[u8], response_body: &[u8]) -> Result<SignedResponse> {
         let ts_ms = now_ms()?;
-        Ok(self.sign_with_timestamp(request_body, response_body, ts_ms))
+        self.sign_with_timestamp(request_body, response_body, ts_ms)
     }
 
     pub fn sign_with_timestamp(
@@ -196,7 +231,7 @@ impl SigningState {
         request_body: &[u8],
         response_body: &[u8],
         timestamp_ms: u64,
-    ) -> SignedResponse {
+    ) -> Result<SignedResponse> {
         let req_hash = sha256(request_body);
         let resp_hash = sha256(response_body);
         let pre_image = build_pre_image(
@@ -206,12 +241,21 @@ impl SigningState {
             timestamp_ms,
         );
         let signature = self.inner.signing_key.sign(&pre_image).to_bytes();
-        SignedResponse {
+        let mldsa_signature = self
+            .inner
+            .mldsa_key
+            .expanded_key()
+            .sign_deterministic(&pre_image, &[])
+            .map_err(|_| anyhow!("ML-DSA-65 signing failed"))?
+            .encode()
+            .to_vec();
+        Ok(SignedResponse {
             signature,
+            mldsa_signature,
             timestamp_ms,
             pubkey: self.pubkey_bytes(),
             pubkey_hex: self.inner.pubkey_hex.clone(),
-        }
+        })
     }
 }
 
@@ -244,6 +288,18 @@ pub(crate) fn now_ms() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .context("system clock before UNIX epoch")?;
     u64::try_from(d.as_millis()).context("clock overflow > u64 ms")
+}
+
+fn derive_mldsa_key(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<ml_dsa::SigningKey<MlDsa65>> {
+    let mut xi = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, seed)
+        .expand(MLDSA_KEY_INFO, xi.as_mut())
+        .map_err(|_| anyhow!("HKDF expand for the ML-DSA seed failed"))?;
+    let key = ml_dsa::SigningKey::<MlDsa65>::from_seed(&B32::from(*xi));
+    if key.as_ref().encode().len() != MLDSA65_PUBKEY_LEN {
+        return Err(anyhow!("ML-DSA-65 public key has an unexpected length"));
+    }
+    Ok(key)
 }
 
 // skR = clamp(SHA-512(seed)[0:32]), as libsodium's crypto_sign_ed25519_sk_to_curve25519.
@@ -299,6 +355,62 @@ mod tests {
         );
     }
 
+    fn mldsa_verifying_key(state: &SigningState) -> ml_dsa::VerifyingKey<MlDsa65> {
+        let enc = ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(state.mldsa_pubkey_bytes())
+            .expect("1952-byte ML-DSA-65 public key");
+        ml_dsa::VerifyingKey::<MlDsa65>::decode(&enc)
+    }
+
+    #[test]
+    fn mldsa_signature_verifies_over_the_ed25519_pre_image() {
+        let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        let (req, resp) = (b"{\"id\":1}".as_slice(), b"{\"result\":\"0x1\"}".as_slice());
+        let signed = state.sign_with_timestamp(req, resp, 42).unwrap();
+        assert_eq!(state.mldsa_pubkey_bytes().len(), MLDSA65_PUBKEY_LEN);
+        assert_eq!(signed.mldsa_signature.len(), MLDSA65_SIGNATURE_LEN);
+        assert_eq!(signed.mldsa_signature_b64().len(), 4412);
+
+        let pre = build_pre_image(&sha256(b"1"), &sha256(req), &sha256(resp), 42);
+        let sig = ml_dsa::Signature::<MlDsa65>::try_from(signed.mldsa_signature.as_slice())
+            .expect("decodable signature");
+        let vk = mldsa_verifying_key(&state);
+        assert!(vk.verify_with_context(&pre, &[], &sig));
+
+        let tampered = build_pre_image(&sha256(b"1"), &sha256(req), &sha256(b"{}"), 42);
+        assert!(!vk.verify_with_context(&tampered, &[], &sig));
+        assert!(!vk.verify_with_context(&pre, b"ctx", &sig));
+    }
+
+    #[test]
+    fn mldsa_key_and_signature_are_deterministic() {
+        let a = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        let b = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        assert_eq!(a.mldsa_pubkey_bytes(), b.mldsa_pubkey_bytes());
+        assert_eq!(
+            a.sign_with_timestamp(b"q", b"r", 7)
+                .unwrap()
+                .mldsa_signature,
+            b.sign_with_timestamp(b"q", b"r", 7)
+                .unwrap()
+                .mldsa_signature
+        );
+        let mut other_seed = TEST_SEED;
+        other_seed[0] ^= 1;
+        let c = SigningState::from_seed(other_seed, "1").unwrap();
+        assert_ne!(a.mldsa_pubkey_bytes(), c.mldsa_pubkey_bytes());
+    }
+
+    #[test]
+    fn mldsa_key_derivation_is_pinned() {
+        // Pins HKDF-SHA256(seed, info = MLDSA_KEY_INFO) -> ML-DSA-65 KeyGen_internal:
+        // a change here re-keys every deployed node.
+        let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        assert_eq!(
+            hex::encode(sha256(state.mldsa_pubkey_bytes())),
+            "2cf2442cc84de8b342d206505084af35ac25f2dfc3d71d338d55c1eedf699c48"
+        );
+    }
+
     #[test]
     fn sha256_matches_known_value() {
         // sha256("") == e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -335,7 +447,9 @@ mod tests {
         let req = br#"{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}"#;
         let resp = br#"{"jsonrpc":"2.0","result":"0x12345","id":1}"#;
 
-        let signed = state.sign_with_timestamp(req, resp, 1_700_000_000_000);
+        let signed = state
+            .sign_with_timestamp(req, resp, 1_700_000_000_000)
+            .unwrap();
         let pre = build_pre_image(
             &sha256(b"1"),
             &sha256(req),
@@ -356,7 +470,7 @@ mod tests {
         let mut tampered = resp.to_vec();
         tampered[0] ^= 0x01;
 
-        let signed = state.sign_with_timestamp(req, resp, 42);
+        let signed = state.sign_with_timestamp(req, resp, 42).unwrap();
         let pre = build_pre_image(&sha256(b"1"), &sha256(req), &sha256(&tampered), 42);
 
         let vk = VerifyingKey::from_bytes(&signed.pubkey).unwrap();
@@ -372,7 +486,9 @@ mod tests {
         let req = br#"{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}"#;
         let resp = br#"{"jsonrpc":"2.0","result":"0x12345","id":1}"#;
 
-        let signed = state.sign_with_timestamp(req, resp, 1_700_000_000_000);
+        let signed = state
+            .sign_with_timestamp(req, resp, 1_700_000_000_000)
+            .unwrap();
         let pre = build_pre_image(
             &sha256(b"-239"),
             &sha256(req),
@@ -394,7 +510,7 @@ mod tests {
         let ts: u64 = 1_700_000_000_000;
 
         let state = SigningState::from_seed(TEST_SEED, "137").unwrap();
-        let signed = state.sign_with_timestamp(req, resp, ts);
+        let signed = state.sign_with_timestamp(req, resp, ts).unwrap();
 
         let other = build_pre_image(&sha256(b"0x89"), &sha256(req), &sha256(resp), ts);
         let vk = VerifyingKey::from_bytes(&signed.pubkey).unwrap();
@@ -410,7 +526,7 @@ mod tests {
         let req =
             br#"[{"jsonrpc":"2.0","method":"a","id":1},{"jsonrpc":"2.0","method":"b","id":2}]"#;
         let resp = br#"[{"jsonrpc":"2.0","result":1,"id":1},{"jsonrpc":"2.0","result":2,"id":2}]"#;
-        let signed = state.sign_with_timestamp(req, resp, 99);
+        let signed = state.sign_with_timestamp(req, resp, 99).unwrap();
         let pre = build_pre_image(&sha256(b"137"), &sha256(req), &sha256(resp), 99);
         let vk = VerifyingKey::from_bytes(&signed.pubkey).unwrap();
         vk.verify(&pre, &signed.signature.into())
@@ -446,14 +562,14 @@ mod tests {
         // Every SignedResponse should already include the rendered hex
         // so the proxy can emit `vRPC-Pubkey` without re-allocating.
         let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
-        let signed = state.sign_with_timestamp(b"req", b"resp", 1);
+        let signed = state.sign_with_timestamp(b"req", b"resp", 1).unwrap();
         assert_eq!(signed.pubkey_hex(), state.pubkey_hex());
     }
 
     #[test]
     fn signature_hex_is_0x_prefixed_64_byte_hex() {
         let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
-        let signed = state.sign_with_timestamp(b"req", b"resp", 1);
+        let signed = state.sign_with_timestamp(b"req", b"resp", 1).unwrap();
         let hex = signed.signature_hex();
         assert!(hex.starts_with("0x"));
         assert_eq!(hex.len(), 2 + 128);
