@@ -102,6 +102,8 @@ struct SigningInner {
     mldsa_key: ml_dsa::SigningKey<MlDsa87>,
     /// Encoded ML-DSA-87 public key, served by `/attestation`.
     mldsa_pubkey: Vec<u8>,
+    /// `0x` + hex of `sha256(mldsa_pubkey)`, the `vRPC-Pubkey-MLDSA` value.
+    mldsa_pubkey_hash_hex: String,
     kem_secret: Zeroizing<[u8; 32]>,
     xwing_key: envelope::XWingKey,
     /// Encoded X-Wing public key, served by `/attestation?v=2`.
@@ -127,6 +129,8 @@ pub struct SignedResponse {
     /// from `SigningInner::pubkey_hex`. Lets the proxy emit `vRPC-Pubkey`
     /// without re-rendering 32 bytes on every signed response.
     pub pubkey_hex: String,
+    /// Cached `vRPC-Pubkey-MLDSA` value: `0x` + hex of `sha256(mldsa_pubkey)`.
+    pub mldsa_pubkey_hash_hex: String,
 }
 
 impl SignedResponse {
@@ -142,6 +146,10 @@ impl SignedResponse {
 
     pub fn pubkey_hex(&self) -> &str {
         &self.pubkey_hex
+    }
+
+    pub fn mldsa_pubkey_hash_hex(&self) -> &str {
+        &self.mldsa_pubkey_hash_hex
     }
 }
 
@@ -167,12 +175,14 @@ impl SigningState {
             &signing_key.verifying_key().to_montgomery().to_bytes(),
         )?;
         let pubkey_hex = prefixed_hex(signing_key.verifying_key().as_bytes());
+        let mldsa_pubkey_hash_hex = prefixed_hex(&sha256(&mldsa_pubkey));
         let chain_id_hash = sha256(chain_id.as_bytes());
         Ok(Self {
             inner: Arc::new(SigningInner {
                 signing_key,
                 mldsa_key,
                 mldsa_pubkey,
+                mldsa_pubkey_hash_hex,
                 kem_secret,
                 xwing_key,
                 xwing_pubkey,
@@ -216,6 +226,11 @@ impl SigningState {
     /// Encoded ML-DSA-87 public key (`MLDSA87_PUBKEY_LEN` bytes).
     pub fn mldsa_pubkey_bytes(&self) -> &[u8] {
         &self.inner.mldsa_pubkey
+    }
+
+    /// `0x` + hex of `sha256(mldsa_pubkey)`: names the ML-DSA key, proves nothing.
+    pub fn mldsa_pubkey_hash_hex(&self) -> &str {
+        &self.inner.mldsa_pubkey_hash_hex
     }
 
     /// Encoded X-Wing public key (`envelope::XWING_PUBKEY_LEN` bytes).
@@ -269,6 +284,7 @@ impl SigningState {
             timestamp_ms,
             pubkey: self.pubkey_bytes(),
             pubkey_hex: self.inner.pubkey_hex.clone(),
+            mldsa_pubkey_hash_hex: self.inner.mldsa_pubkey_hash_hex.clone(),
         })
     }
 }
@@ -431,6 +447,19 @@ mod tests {
             hex::encode(sha256(state.mldsa_pubkey_bytes())),
             "972966a18c76f6fc7e00c8f351d32a2ee9ee2bb5121b80a1880f256e8f0c0942"
         );
+    }
+
+    #[test]
+    fn mldsa_pubkey_hash_is_cached_on_signed_responses() {
+        let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        let expected = "0x972966a18c76f6fc7e00c8f351d32a2ee9ee2bb5121b80a1880f256e8f0c0942";
+        assert_eq!(state.mldsa_pubkey_hash_hex(), expected);
+        assert_eq!(
+            state.mldsa_pubkey_hash_hex(),
+            prefixed_hex(&sha256(state.mldsa_pubkey_bytes()))
+        );
+        let signed = state.sign_with_timestamp(b"q", b"r", 7).unwrap();
+        assert_eq!(signed.mldsa_pubkey_hash_hex(), expected);
     }
 
     #[test]

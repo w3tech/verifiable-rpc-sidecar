@@ -703,8 +703,8 @@ pub fn verify_signed_response(
     Ok(())
 }
 
-/// Post-quantum check: ML-DSA-87-verify `vRPC-Signature-MLDSA` with the key
-/// taken from `/attestation?v=2`.
+/// Post-quantum check: `vRPC-Pubkey-MLDSA` names the key taken from
+/// `/attestation?v=2`, and `vRPC-Signature-MLDSA` verifies with it.
 pub fn verify_mldsa_response(
     chain_id: &str,
     request_body: &[u8],
@@ -713,6 +713,14 @@ pub fn verify_mldsa_response(
 ) -> TestResult<()> {
     use base64::Engine as _;
     use ml_dsa::MlDsa87;
+    use sha2::{Digest, Sha256};
+    let fingerprint = format!("0x{}", hex::encode(Sha256::digest(mldsa_pubkey)));
+    if header_str(&resp.headers, "vrpc-pubkey-mldsa") != fingerprint {
+        return Err(format!(
+            "vRPC-Pubkey-MLDSA {:?} is not sha256 of the v2 pubkey {fingerprint}",
+            header_str(&resp.headers, "vrpc-pubkey-mldsa")
+        ));
+    }
     let sig = base64::engine::general_purpose::STANDARD
         .decode(header_str(&resp.headers, "vrpc-signature-mldsa"))
         .map_err(to_err)?;

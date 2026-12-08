@@ -415,6 +415,10 @@ fn assert_signature(headers: &HeaderMap, outer_req: &[u8], outer_resp: &[u8]) {
         signature_verifies(headers, outer_req, outer_resp),
         "signature verifies"
     );
+    assert_eq!(
+        header(headers, "vrpc-pubkey-mldsa"),
+        format!("0x{}", hex::encode(sha256(signer().mldsa_pubkey_bytes())))
+    );
 }
 
 const BAD_REQUEST_BODY: &[u8] = br#"{"type":"urn:vrpc:error:bad-request","title":"Bad request"}"#;
@@ -1016,12 +1020,13 @@ async fn node_response_is_reduced_to_status_content_type_and_body() {
             "content-type",
             "vrpc-batch-size",
             "vrpc-pubkey",
+            "vrpc-pubkey-mldsa",
             "vrpc-signature",
             "vrpc-signature-mldsa",
             "vrpc-timestamp"
         ]
     );
-    assert_eq!(x.headers.len(), 6);
+    assert_eq!(x.headers.len(), 7);
 }
 
 #[tokio::test]
@@ -1541,6 +1546,7 @@ mod router {
                 "date",
                 "vrpc-batch-size",
                 "vrpc-pubkey",
+                "vrpc-pubkey-mldsa",
                 "vrpc-signature",
                 "vrpc-signature-mldsa",
                 "vrpc-timestamp"

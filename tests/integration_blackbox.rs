@@ -20,8 +20,8 @@
 mod common;
 
 use common::{
-    acquire_blackbox_sidecar, decode_hex_0x, env_var, get, gunzip, header_str, http_client,
-    post_bytes, verify_signed_response,
+    acquire_blackbox_sidecar, decode_hex_0x, env_var, fetch_v2_keys_from_attestation, get, gunzip,
+    header_str, http_client, post_bytes, verify_mldsa_response, verify_signed_response,
 };
 use serial_test::serial;
 
@@ -236,7 +236,13 @@ async fn bb5_method_response_signed_and_verifies() {
     let resp = post_bytes(&client, &format!("{}/", s.base_url), body.clone(), &headers)
         .await
         .expect("post");
-    for h in ["vrpc-signature", "vrpc-timestamp", "vrpc-pubkey"] {
+    for h in [
+        "vrpc-signature",
+        "vrpc-timestamp",
+        "vrpc-pubkey",
+        "vrpc-signature-mldsa",
+        "vrpc-pubkey-mldsa",
+    ] {
         assert!(
             resp.headers.get(h).is_some(),
             "missing header {h} on method response"
@@ -252,6 +258,11 @@ async fn bb5_method_response_signed_and_verifies() {
     );
     verify_signed_response(&s.chain_id, &body, &resp)
         .unwrap_or_else(|e| panic!("verify failed: {e}"));
+    let keys = fetch_v2_keys_from_attestation(&s.base_url)
+        .await
+        .expect("v2 keys bound by REPORTDATA");
+    verify_mldsa_response(&s.chain_id, &body, &resp, &keys.mldsa)
+        .unwrap_or_else(|e| panic!("ML-DSA key id and signature: {e}"));
 }
 
 /// BB6 — Signature actually binds the body bytes: flipping one byte of the

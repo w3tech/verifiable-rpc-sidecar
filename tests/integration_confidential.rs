@@ -213,6 +213,11 @@ async fn c1_sealed_round_trip_uses_the_attested_key() {
         header_str(&resp.headers, "vrpc-pubkey"),
         format!("0x{}", hex::encode(rig.pk))
     );
+    let keys = fetch_v2_keys_from_attestation(&rig.sidecar.base_url)
+        .await
+        .expect("v2 keys bound by REPORTDATA");
+    verify_mldsa_response(CHAIN_ID, &outer_req, &resp, &keys.mldsa)
+        .unwrap_or_else(|e| panic!("ML-DSA key id and signature: {e}"));
     let (status, fields, body) = inner_response(&open_confidential(&client, &resp.body));
     assert_eq!(status, 200);
     assert_eq!(

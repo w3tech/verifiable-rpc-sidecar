@@ -88,13 +88,14 @@ Every proxied response — any path other than `/attestation` and `/info`, which
 | `vRPC-Timestamp` | Unix milliseconds (u64) when the sidecar signed this response. Clients enforce their own freshness window (e.g. 60 s). |
 | `vRPC-Signature` | `0x`-prefixed 64-byte Ed25519 signature over the 104-byte canonical pre-image: `sha256(utf8(chain_id)) (32B) ‖ sha256(request_body) (32B) ‖ sha256(response_body) (32B) ‖ timestamp_ms (8B LE)`. The chain id is an opaque string — `42161`, `0x89`, TON's `-239` are all hashed as UTF-8 bytes, never parsed numerically. |
 | `vRPC-Signature-MLDSA` | Standard base64 (RFC 4648 §4, with padding; 6172 chars) of a 4627-byte ML-DSA-87 (FIPS 204) signature over the **same** 104-byte pre-image: deterministic variant, empty context string. The parameter set is ML-DSA-87, fixed by the attested key length (2592 B); the header name carries no level. Its key is `pubkey` from a `?v=2` `/attestation`. Since v0.6.0. |
+| `vRPC-Pubkey-MLDSA` | `0x`-prefixed 32-byte hex: SHA-256 of the ML-DSA-87 public key that signed this response (the 2592 bytes of `pubkey` in a `?v=2` `/attestation`). A key identifier, not a proof: it lets a client with several nodes behind one proxy pick the cached v2 attestation without receiving the key on every response; trust still comes only from that attestation. Since v0.6.0. |
 
 The pre-image hashes the request body bytes the client sent (verbatim) and the **content-decoded** response body (the upstream's plaintext, before any client-facing compression). To verify:
 
 1. Fetch and validate `/attestation` (v1 for the Ed25519 key, `?v=2` for the ML-DSA-87 key); extract `pubkey`.
 2. For each response: if `Content-Encoding: gzip` is set, decode the body first. Rebuild the pre-image from the request body you sent, the **content-decoded** response body, the `vRPC-Timestamp` value, and `sha256(utf8(chain_id))` at `[0..32]`. The verifier learns the chain id string out-of-band (its own config); no new wire headers.
 3. v1 verifiers: Ed25519-verify `vRPC-Signature` against the pre-image and `pubkey` from a v1 attestation.
-4. Post-quantum verifiers: ML-DSA-87-verify `vRPC-Signature-MLDSA` against the same pre-image and `pubkey` from a `?v=2` attestation (see below), and reject the response unless that signature verifies.
+4. Post-quantum verifiers: check that `vRPC-Pubkey-MLDSA` equals SHA-256 of `pubkey` from a `?v=2` attestation (see below), then ML-DSA-87-verify `vRPC-Signature-MLDSA` against the same pre-image and that `pubkey`, and reject the response unless both checks pass.
 
 **Version gate (breaking change):** this contract replaces the previous 80-byte pre-image (`chain_id` u64 LE at `[0..8]`). There is no dual-accept — verifiers must build the matching 104-byte pre-image (SDK ≥ next minor). Deployed nodes keep the old image until their compose is updated; upgrade the node's sidecar image and the verifier SDK together.
 
@@ -199,7 +200,7 @@ Every encrypted response carries:
 
 | Header | Meaning |
 |--------|---------|
-| `vRPC-Signature`, `vRPC-Signature-MLDSA`, `vRPC-Timestamp`, `vRPC-Pubkey` | As on proxied responses, with the same 104-byte pre-image computed over the outer request body (the encapsulated request) and the outer response body (the encapsulated response). |
+| `vRPC-Signature`, `vRPC-Signature-MLDSA`, `vRPC-Timestamp`, `vRPC-Pubkey`, `vRPC-Pubkey-MLDSA` | As on proxied responses, with the same 104-byte pre-image computed over the outer request body (the encapsulated request) and the outer response body (the encapsulated response). |
 | `vRPC-Batch-Size` | Number of calls counted in the inner body (see [Batches](#batches)). Not covered by the signature. |
 
 Encrypted responses are never compressed, so the signature covers the bytes on the wire.
