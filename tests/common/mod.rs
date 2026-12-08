@@ -10,7 +10,9 @@
 //! - `HttpClient` — wrapper around `hyper_util` legacy `Client` for plain HTTP
 //!   calls to the sidecar.
 //! - `verify_signed_response` — Ed25519-verifies a sidecar-signed response
-//!   against the canonical 80-byte pre-image.
+//!   against the canonical 104-byte pre-image.
+//! - `seal_confidential` / `open_confidential` — client side of Ankr
+//!   Confidential RPC; `StallingUpstream` — an upstream that never finishes.
 //!
 //! Required env vars (see `tests/integration_*.rs` for which tier needs which):
 //!   DSTACK_SIMULATOR_BIN          — absolute path to the `dstack-simulator` binary
@@ -155,7 +157,7 @@ pub struct SidecarHandle {
     child: Child,
     pub base_url: String,
     pub signing_pubkey: [u8; 32],
-    pub chain_id: u64,
+    pub chain_id: String,
     stdout_join: Option<JoinHandle<()>>,
     captured: Arc<Mutex<Vec<String>>>,
 }
@@ -173,7 +175,7 @@ impl SidecarHandle {
         SidecarRef {
             base_url: self.base_url.clone(),
             signing_pubkey: self.signing_pubkey,
-            chain_id: self.chain_id,
+            chain_id: self.chain_id.clone(),
         }
     }
 }
@@ -186,7 +188,7 @@ impl SidecarHandle {
 pub struct SidecarRef {
     pub base_url: String,
     pub signing_pubkey: [u8; 32],
-    pub chain_id: u64,
+    pub chain_id: String,
 }
 
 /// Acquired sidecar — either an `External` reference (no cleanup) or a `Local`
@@ -239,9 +241,6 @@ impl SidecarAcquisition {
 /// mode requires the usual `DSTACK_SIMULATOR_BIN` + `DSTACK_SIMULATOR_FIXTURES_DIR`.
 pub async fn acquire_blackbox_sidecar() -> SidecarAcquisition {
     if let (Some(url), Some(chain_id)) = (env_var("SIDECAR_URL"), env_var("SIDECAR_CHAIN_ID")) {
-        let chain_id: u64 = chain_id
-            .parse()
-            .unwrap_or_else(|e| panic!("SIDECAR_CHAIN_ID is not a u64: {e}"));
         let pubkey = fetch_pubkey_from_attestation(&url)
             .await
             .unwrap_or_else(|e| panic!("could not bootstrap pubkey from {url}/attestation: {e}"));
@@ -255,7 +254,7 @@ pub async fn acquire_blackbox_sidecar() -> SidecarAcquisition {
     let upstream = MockUpstream::start().await;
     let sidecar = spawn_sidecar(SidecarSpawn {
         upstream_url: &upstream.url.clone(),
-        chain_id: 1,
+        chain_id: "1",
         dstack_endpoint: simulator.socket(),
         extra_env: vec![],
     });
@@ -320,7 +319,7 @@ pub fn ephemeral_port() -> u16 {
 
 pub struct SidecarSpawn<'a> {
     pub upstream_url: &'a str,
-    pub chain_id: u64,
+    pub chain_id: &'a str,
     pub dstack_endpoint: &'a Path,
     pub extra_env: Vec<(&'a str, &'a str)>,
 }
@@ -334,7 +333,7 @@ pub fn spawn_sidecar(args: SidecarSpawn) -> SidecarHandle {
         .arg("--upstream-url")
         .arg(args.upstream_url)
         .arg("--chain-id")
-        .arg(args.chain_id.to_string())
+        .arg(args.chain_id)
         .arg("--dstack-endpoint")
         .arg(args.dstack_endpoint);
     // Simulator may not populate compose_hash; tests must keep booting.
@@ -404,7 +403,7 @@ pub fn spawn_sidecar(args: SidecarSpawn) -> SidecarHandle {
         child,
         base_url: format!("http://127.0.0.1:{port}"),
         signing_pubkey: pubkey,
-        chain_id: args.chain_id,
+        chain_id: args.chain_id.to_owned(),
         stdout_join: Some(join),
         captured,
     }
@@ -414,7 +413,7 @@ pub fn spawn_sidecar(args: SidecarSpawn) -> SidecarHandle {
 /// Returns the captured stderr and the exit status.
 pub fn spawn_sidecar_expect_fail(
     upstream_url: &str,
-    chain_id: u64,
+    chain_id: &str,
     dstack_endpoint: &Path,
     within: Duration,
 ) -> (Vec<String>, std::process::ExitStatus) {
@@ -426,7 +425,7 @@ pub fn spawn_sidecar_expect_fail(
         .arg("--upstream-url")
         .arg(upstream_url)
         .arg("--chain-id")
-        .arg(chain_id.to_string())
+        .arg(chain_id)
         .arg("--dstack-endpoint")
         .arg(dstack_endpoint)
         .env("SIDECAR_ALLOW_EMPTY_COMPOSE_HASH", "true")
@@ -564,18 +563,19 @@ pub async fn get(client: &Hyper, url: &str) -> TestResult<HttpResponse> {
 // ===== Signature verification =====
 
 pub fn build_pre_image(
-    chain_id: u64,
+    chain_id: &str,
     request_body: &[u8],
     response_body: &[u8],
     timestamp_ms: u64,
-) -> [u8; 80] {
+) -> [u8; 104] {
+    let chain_hash = sha2_256(chain_id.as_bytes());
     let req_hash = sha2_256(request_body);
     let resp_hash = sha2_256(response_body);
-    let mut buf = [0u8; 80];
-    buf[0..8].copy_from_slice(&chain_id.to_le_bytes());
-    buf[8..40].copy_from_slice(&req_hash);
-    buf[40..72].copy_from_slice(&resp_hash);
-    buf[72..80].copy_from_slice(&timestamp_ms.to_le_bytes());
+    let mut buf = [0u8; 104];
+    buf[0..32].copy_from_slice(&chain_hash);
+    buf[32..64].copy_from_slice(&req_hash);
+    buf[64..96].copy_from_slice(&resp_hash);
+    buf[96..104].copy_from_slice(&timestamp_ms.to_le_bytes());
     buf
 }
 
@@ -609,7 +609,7 @@ pub fn gunzip(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn verify_signed_response(
-    chain_id: u64,
+    chain_id: &str,
     request_body: &[u8],
     resp: &HttpResponse,
 ) -> TestResult<()> {
@@ -638,6 +638,20 @@ pub fn verify_signed_response(
     let pre = build_pre_image(chain_id, request_body, &resp.body, ts_ms);
     let vk = VerifyingKey::from_bytes(&pk32).map_err(to_err)?;
     vk.verify(&pre, &sig64.into()).map_err(to_err)?;
+
+    // The ML-DSA-87 signature rides next to Ed25519 on every signed response;
+    // its key comes from `/attestation`, so here only its encoding is checked.
+    use base64::Engine as _;
+    let mldsa_b64 = header_str(&resp.headers, "vrpc-signature-mldsa");
+    let mldsa = base64::engine::general_purpose::STANDARD
+        .decode(mldsa_b64)
+        .map_err(to_err)?;
+    if mldsa.len() != 4627 {
+        return Err(format!(
+            "ML-DSA-87 signature must be 4627B, got {}",
+            mldsa.len()
+        ));
+    }
     Ok(())
 }
 
@@ -804,4 +818,236 @@ async fn handle(
         builder = builder.header(k, v);
     }
     Ok(builder.body(Full::new(resp.body)).unwrap())
+}
+
+// ===== Ankr Confidential RPC client =====
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use aes_gcm::aead::{Aead as _, KeyInit};
+use hpke::aead::AesGcm256;
+use hpke::kdf::HkdfSha256;
+use hpke::kem::X25519HkdfSha256;
+use hpke::{Deserializable, OpModeS, Serializable};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub const CONFIDENTIAL_HDR: [u8; 7] = [0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x02];
+
+struct OsRng;
+
+impl hpke::rand_core::TryRng for OsRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        hpke::rand_core::utils::next_word_via_fill(self)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        hpke::rand_core::utils::next_word_via_fill(self)
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
+        getrandom::fill(dest).expect("os rng");
+        Ok(())
+    }
+}
+
+impl hpke::rand_core::TryCryptoRng for OsRng {}
+
+pub struct ConfidentialClient {
+    pub enc: Vec<u8>,
+    pub secret: [u8; 32],
+}
+
+/// The X25519 key a client encrypts to: the Montgomery form of the attested Ed25519 pubkey.
+pub fn confidential_pk_r(signing_pubkey: &[u8; 32]) -> [u8; 32] {
+    VerifyingKey::from_bytes(signing_pubkey)
+        .expect("ed25519 pubkey")
+        .to_montgomery()
+        .to_bytes()
+}
+
+fn varint(v: usize, out: &mut Vec<u8>) {
+    if v < 1 << 6 {
+        out.push(v as u8);
+    } else if v < 1 << 14 {
+        out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes());
+    } else {
+        assert!(v < 1 << 30);
+        out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
+    }
+}
+
+fn vec_(bytes: &[u8], out: &mut Vec<u8>) {
+    varint(bytes.len(), out);
+    out.extend_from_slice(bytes);
+}
+
+pub fn bhttp_request(
+    method: &[u8],
+    path: &[u8],
+    fields: &[(&[u8], &[u8])],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![0x00];
+    for control in [method, b"https".as_slice(), b"localhost", path] {
+        vec_(control, &mut out);
+    }
+    let mut section = Vec::new();
+    for (name, value) in fields {
+        vec_(name, &mut section);
+        vec_(value, &mut section);
+    }
+    vec_(&section, &mut out);
+    vec_(body, &mut out);
+    vec_(&[], &mut out);
+    out
+}
+
+pub fn confidential_info() -> Vec<u8> {
+    let mut info = b"message/bhttp request\x00".to_vec();
+    info.extend_from_slice(&CONFIDENTIAL_HDR);
+    info
+}
+
+pub fn seal_confidential(pk_r: &[u8; 32], bhttp: &[u8]) -> (Vec<u8>, ConfidentialClient) {
+    let pk = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(pk_r).expect("pkR");
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+        &OpModeS::Base,
+        &pk,
+        &confidential_info(),
+        &mut OsRng,
+    )
+    .expect("hpke sender");
+    let ct = ctx.seal(bhttp, b"").expect("hpke seal");
+    let mut secret = [0u8; 32];
+    ctx.export(b"message/bhttp response", &mut secret)
+        .expect("hpke export");
+    let enc = enc.to_bytes().to_vec();
+    let mut body = CONFIDENTIAL_HDR.to_vec();
+    body.extend_from_slice(&enc);
+    body.extend_from_slice(&ct);
+    (body, ConfidentialClient { enc, secret })
+}
+
+pub fn open_confidential(client: &ConfidentialClient, body: &[u8]) -> Vec<u8> {
+    assert!(body.len() >= 32, "response shorter than its nonce");
+    let (nonce, ct) = body.split_at(32);
+    let mut salt = client.enc.clone();
+    salt.extend_from_slice(nonce);
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), &client.secret);
+    let mut key = [0u8; 32];
+    hk.expand(b"key", &mut key).expect("hkdf key");
+    let mut aead_nonce = [0u8; 12];
+    hk.expand(b"nonce", &mut aead_nonce).expect("hkdf nonce");
+    aes_gcm::Aes256Gcm::new_from_slice(&key)
+        .expect("aes key")
+        .decrypt(&aead_nonce.into(), ct)
+        .expect("open response")
+}
+
+pub type InnerResponseParts = (u16, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
+
+pub fn inner_response(plaintext: &[u8]) -> InnerResponseParts {
+    let msg = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(plaintext))
+        .expect("inner bhttp response");
+    let status = msg.control().status().expect("response status").code();
+    let fields = msg
+        .header()
+        .iter()
+        .map(|f| (f.name().to_vec(), f.value().to_vec()))
+        .collect();
+    (status, fields, msg.content().to_vec())
+}
+
+pub async fn post_confidential(
+    client: &Hyper,
+    url: &str,
+    body: Vec<u8>,
+) -> TestResult<HttpResponse> {
+    let req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri(url)
+        .header("content-type", "message/ohttp-req")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(to_err)?;
+    let resp = client.request(req).await.map_err(to_err)?;
+    let (parts, body) = resp.into_parts();
+    let bytes = body.collect().await.map_err(to_err)?.to_bytes();
+    Ok(HttpResponse {
+        status: parts.status,
+        headers: parts.headers,
+        body: bytes,
+    })
+}
+
+// ===== Stalling upstream =====
+
+/// Reads each request, writes `prefix` and then holds the connection open until the peer closes it.
+pub struct StallingUpstream {
+    pub url: String,
+    conns: Arc<AtomicUsize>,
+}
+
+impl StallingUpstream {
+    pub async fn start(prefix: &'static [u8]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling");
+        let addr = listener.local_addr().expect("addr");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let counter = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if read_request(&mut stream).await.is_none() {
+                        return;
+                    }
+                    if !prefix.is_empty() && stream.write_all(prefix).await.is_err() {
+                        return;
+                    }
+                    let mut sink = [0u8; 1024];
+                    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            conns,
+        }
+    }
+
+    pub fn conns(&self) -> usize {
+        self.conns.load(Ordering::SeqCst)
+    }
+}
+
+async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<()> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < head_end + len {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(())
 }

@@ -38,6 +38,10 @@ use crate::signing::SigningState;
 /// surfaces on the request-receiving side.
 pub type HyperClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
+/// Longest path-and-query `http` can index safely: `PathAndQuery` keeps the
+/// query offset as a `u16` and does not check the length itself.
+pub(crate) const MAX_PATH_AND_QUERY: usize = u16::MAX as usize - 1;
+
 #[derive(Clone)]
 pub struct UpstreamClient {
     client: HyperClient,
@@ -70,6 +74,14 @@ impl UpstreamClient {
             upstream_url,
             max_body_bytes,
         })
+    }
+
+    /// The configured base with the inbound path and query, built like the
+    /// `/confidential` upstream URI; `None` when they do not form a valid URI.
+    fn upstream_uri(&self, parts: &http::request::Parts) -> Option<Uri> {
+        let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+        let path_and_query = self.origin_path_and_query(path_and_query.as_bytes())?;
+        self.origin_uri(path_and_query).ok()
     }
 
     /// Byte-opaque pass-through with per-response signing.
@@ -106,14 +118,54 @@ impl UpstreamClient {
         Ok(build_signed_response(up_parts, response_bytes, signed))
     }
 
+    /// The configured base path followed by `path_and_query`, or `None` when
+    /// the result is too long or not a valid path-and-query.
+    pub(crate) fn origin_path_and_query(
+        &self,
+        path_and_query: &[u8],
+    ) -> Option<http::uri::PathAndQuery> {
+        let prefix = self.upstream_url.path().trim_end_matches('/').as_bytes();
+        if prefix.len() + path_and_query.len() > MAX_PATH_AND_QUERY {
+            return None;
+        }
+        let mut joined = Vec::with_capacity(prefix.len() + path_and_query.len());
+        joined.extend_from_slice(prefix);
+        joined.extend_from_slice(path_and_query);
+        http::uri::PathAndQuery::try_from(joined).ok()
+    }
+
+    /// The configured scheme and authority with `path_and_query`.
+    pub(crate) fn origin_uri(
+        &self,
+        path_and_query: http::uri::PathAndQuery,
+    ) -> Result<Uri, http::Error> {
+        let mut parts = http::uri::Parts::default();
+        parts.scheme = self.upstream_url.scheme().cloned();
+        parts.authority = self.upstream_url.authority().cloned();
+        parts.path_and_query = Some(path_and_query);
+        Ok(Uri::from_parts(parts)?)
+    }
+
+    /// Send a prebuilt request on the shared pool without logging.
+    pub(crate) async fn send(
+        &self,
+        up_req: hyper::Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+        self.client.request(up_req).await
+    }
+
     async fn send_upstream(
         &self,
         parts: http::request::Parts,
         request_bytes: Bytes,
     ) -> Result<hyper::Response<hyper::body::Incoming>, Response> {
+        let upstream_uri = self.upstream_uri(&parts).ok_or_else(|| {
+            warn!("failed to build upstream URI");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })?;
         let mut up_builder = hyper::Request::builder()
             .method(parts.method.clone())
-            .uri(self.upstream_url.clone());
+            .uri(upstream_uri);
         for (name, value) in &parts.headers {
             // Skip the client's `Accept-Encoding` entirely; the upstream value is
             // forced to `identity` below so the node returns plaintext and the
@@ -186,7 +238,7 @@ fn sign_or_500(
     response_bytes: &[u8],
 ) -> Result<crate::signing::SignedResponse, Response> {
     signer.sign(request_bytes, response_bytes).map_err(|err| {
-        warn!(error = %err, "refusing to sign: clock unusable");
+        warn!(error = %err, "refusing to sign");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })
 }
@@ -210,7 +262,8 @@ fn build_signed_response(
     builder = builder
         .header("vRPC-Signature", signed.signature_hex())
         .header("vRPC-Timestamp", signed.timestamp_ms.to_string())
-        .header("vRPC-Pubkey", signed.pubkey_hex());
+        .header("vRPC-Pubkey", signed.pubkey_hex())
+        .header("vRPC-Signature-MLDSA", signed.mldsa_signature_b64());
     builder
         .body(Body::from(response_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -371,7 +424,7 @@ mod tests {
 
         let client =
             UpstreamClient::new(upstream_url, None).expect("UpstreamClient::new valid URL");
-        let signer = SigningState::from_seed([0u8; 32], 1);
+        let signer = SigningState::from_seed([0u8; 32], "1").unwrap();
 
         let req = Request::builder()
             .method("POST")
@@ -475,7 +528,7 @@ mod tests {
 
         let client = UpstreamClient::new("http://127.0.0.1:1/".into(), None)
             .expect("UpstreamClient::new valid URL");
-        let signer = SigningState::from_seed([0u8; 32], 1);
+        let signer = SigningState::from_seed([0u8; 32], "1").unwrap();
 
         let req = Request::builder()
             .method("POST")
@@ -507,5 +560,88 @@ mod tests {
                 || (!body_str.contains("\"jsonrpc\"") && !body_str.contains("\"error\":{")),
             "502 body must not be a synthesized JSON-RPC envelope; got: {body_str}"
         );
+    }
+
+    fn parts_for(uri: &str) -> http::request::Parts {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .expect("build request")
+            .into_parts()
+            .0
+    }
+
+    /// The upstream URI is the configured base plus the
+    /// inbound request's path+query. A path-based REST call (TON's
+    /// `GET /getConsensusBlock`) against a base origin reaches its endpoint
+    /// instead of a single fixed path.
+    #[test]
+    fn upstream_uri_is_base_plus_request_path_and_query() {
+        let client =
+            UpstreamClient::new("http://127.0.0.1:43677".into(), None).expect("valid upstream URL");
+        let parts = parts_for("/getConsensusBlock?limit=1");
+        let uri = client.upstream_uri(&parts).expect("build upstream uri");
+        assert_eq!(
+            uri.to_string(),
+            "http://127.0.0.1:43677/getConsensusBlock?limit=1"
+        );
+    }
+
+    /// The configured base is used verbatim — a base PATH prefix is preserved
+    /// (not trimmed) and the request path is appended after it.
+    #[test]
+    fn upstream_uri_preserves_configured_base_path() {
+        let client = UpstreamClient::new("http://127.0.0.1:43677/api/v2".into(), None)
+            .expect("valid upstream URL");
+        let parts = parts_for("/getConsensusBlock");
+        let uri = client.upstream_uri(&parts).expect("build upstream uri");
+        assert_eq!(
+            uri.to_string(),
+            "http://127.0.0.1:43677/api/v2/getConsensusBlock"
+        );
+    }
+
+    /// A single trailing slash on the base is not doubled with the request's
+    /// leading slash.
+    #[test]
+    fn upstream_uri_base_trailing_slash_not_doubled() {
+        let client = UpstreamClient::new("http://127.0.0.1:43677/api/".into(), None)
+            .expect("valid upstream URL");
+        let parts = parts_for("/foo");
+        let uri = client.upstream_uri(&parts).expect("build upstream uri");
+        assert_eq!(uri.to_string(), "http://127.0.0.1:43677/api/foo");
+    }
+
+    /// A query in the configured base is not used.
+    #[test]
+    fn upstream_uri_ignores_base_query() {
+        let client = UpstreamClient::new("http://127.0.0.1:43677/rpc?apikey=K".into(), None)
+            .expect("valid upstream URL");
+        let parts = parts_for("/x?y=1");
+        let uri = client.upstream_uri(&parts).expect("build upstream uri");
+        assert_eq!(uri.to_string(), "http://127.0.0.1:43677/rpc/x?y=1");
+    }
+
+    /// jsonRPC backward-compat: a client `POST /jsonRPC` against a base origin
+    /// resolves to `<base>/jsonRPC` — existing EVM/TON jsonRPC vRPC nodes
+    /// behave identically after the change (their config must be the base origin).
+    #[test]
+    fn upstream_uri_preserves_jsonrpc_path() {
+        let client =
+            UpstreamClient::new("http://127.0.0.1:8545".into(), None).expect("valid upstream URL");
+        let parts = parts_for("/jsonRPC");
+        let uri = client.upstream_uri(&parts).expect("build upstream uri");
+        assert_eq!(uri.to_string(), "http://127.0.0.1:8545/jsonRPC");
+    }
+
+    /// Root path forwarded as-is (EVM JSON-RPC at the root posts to `/`).
+    #[test]
+    fn upstream_uri_forwards_root_path() {
+        let client =
+            UpstreamClient::new("http://127.0.0.1:8545".into(), None).expect("valid upstream URL");
+        let parts = parts_for("/");
+        let uri = client.upstream_uri(&parts).expect("build upstream uri");
+        assert_eq!(uri.to_string(), "http://127.0.0.1:8545/");
     }
 }

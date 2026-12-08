@@ -8,10 +8,12 @@ use tokio::signal;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 use dstack_sdk::dstack_client::DstackClient;
 
 use rpc_attest_sidecar::attestation::AttestationState;
+use rpc_attest_sidecar::confidential::ConfidentialConfig;
 use rpc_attest_sidecar::config::Config;
 use rpc_attest_sidecar::proxy::UpstreamClient;
 use rpc_attest_sidecar::server::{build_router, AppState};
@@ -31,7 +33,7 @@ async fn main() -> Result<()> {
     info!(
         listen_addr = %config.listen_addr,
         upstream = %config.upstream_url,
-        chain_id = config.chain_id,
+        chain_id = %config.chain_id,
         key_derivation_path = %config.key_path,
         dstack_endpoint = ?config.dstack_endpoint,
         "starting rpc-attest-sidecar"
@@ -72,6 +74,12 @@ async fn main() -> Result<()> {
             upstream,
             signing,
             attestation,
+            confidential: ConfidentialConfig {
+                max_request_bytes: config.confidential_max_body_bytes,
+                max_response_bytes: config.confidential_max_response_bytes,
+                max_batch_size: usize::from(config.confidential_max_batch_size),
+                upstream_timeout: Duration::from_secs(config.confidential_upstream_timeout_secs),
+            },
         },
         config.max_body_bytes,
     );
@@ -98,13 +106,16 @@ async fn bootstrap_tdx_identity(
         .get_key(Some(config.key_path.clone()), config.key_purpose.clone())
         .await
         .context("dstack get_key")?;
-    let key_bytes = key_response.decode_key().context("hex-decode dstack key")?;
-    let signing = SigningState::from_dstack_bytes(&key_bytes, config.chain_id)
+    let key_hex = Zeroizing::new(key_response.key);
+    let mut key_bytes = Zeroizing::new(vec![0u8; key_hex.len() / 2]);
+    hex::decode_to_slice(key_hex.as_bytes(), &mut key_bytes).context("hex-decode dstack key")?;
+    let signing = SigningState::from_dstack_bytes(&key_bytes, config.chain_id.clone())
         .context("derive signing key")?;
 
     let attestation = AttestationState::bootstrap(
         dstack,
         signing.pubkey_bytes(),
+        signing.mldsa_pubkey_bytes().to_vec(),
         config.allow_empty_compose_hash,
     )
     .await
