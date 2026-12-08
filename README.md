@@ -14,10 +14,13 @@
 
 ## Pulling and verifying the image
 
-Released images are published publicly on GHCR:
+Released images are published publicly on GHCR. Pick a release tag from the
+[tags page](https://github.com/w3tech/verifiable-rpc-sidecar/tags):
 
 ```bash
-docker pull ghcr.io/w3tech/verifiable-rpc-sidecar:v0.4.1
+IMAGE=ghcr.io/w3tech/verifiable-rpc-sidecar
+TAG=<release tag>
+docker pull "$IMAGE:$TAG"
 ```
 
 Every image is signed with [cosign](https://github.com/sigstore/cosign) keyless
@@ -26,15 +29,15 @@ no long-lived signing key. Verify provenance before running it:
 
 ```bash
 # a specific release tag
-cosign verify ghcr.io/w3tech/verifiable-rpc-sidecar:v0.4.1 \
-  --certificate-identity "https://github.com/w3tech/verifiable-rpc-sidecar/.github/workflows/publish.yml@refs/tags/v0.4.1" \
+cosign verify "$IMAGE:$TAG" \
+  --certificate-identity "https://github.com/w3tech/verifiable-rpc-sidecar/.github/workflows/publish.yml@refs/tags/$TAG" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 ```bash
-# or accept any release tag (regexp identity)
-cosign verify ghcr.io/w3tech/verifiable-rpc-sidecar:v0.4.1 \
-  --certificate-identity-regexp '^https://github.com/w3tech/verifiable-rpc-sidecar/\.github/workflows/publish\.yml@refs/tags/v' \
+# or accept any GA release tag (regexp identity); rc tags are signed too but not matched
+cosign verify "$IMAGE:$TAG" \
+  --certificate-identity-regexp '^https://github\.com/w3tech/verifiable-rpc-sidecar/\.github/workflows/publish\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -42,14 +45,14 @@ A successful verify confirms the image was built and signed by this repo's
 release workflow. Images also carry SLSA build provenance and an SBOM:
 
 ```bash
-cosign download attestation ghcr.io/w3tech/verifiable-rpc-sidecar:v0.4.1
-docker buildx imagetools inspect ghcr.io/w3tech/verifiable-rpc-sidecar:v0.4.1
+docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Provenance}}'
+docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .SBOM}}'
 ```
 
 For production, pin by immutable digest (tag is only a convenience label):
 
 ```yaml
-image: ghcr.io/w3tech/verifiable-rpc-sidecar@sha256:<digest>  # v0.4.1
+image: ghcr.io/w3tech/verifiable-rpc-sidecar@sha256:<digest>
 ```
 
 > Note: this verifies *who built the image*. The runtime trust guarantee —
