@@ -84,17 +84,17 @@ Every proxied response — any path other than `/attestation` and `/info`, which
 
 | Header | Meaning |
 |--------|---------|
-| `vRPC-Pubkey` | `0x`-prefixed 32-byte hex — the Ed25519 verifying key. Must match the `pubkey` in `/attestation`. |
+| `vRPC-Pubkey` | `0x`-prefixed 32-byte hex — the Ed25519 verifying key. Must match the `pubkey` in a v1 `/attestation`. |
 | `vRPC-Timestamp` | Unix milliseconds (u64) when the sidecar signed this response. Clients enforce their own freshness window (e.g. 60 s). |
 | `vRPC-Signature` | `0x`-prefixed 64-byte Ed25519 signature over the 104-byte canonical pre-image: `sha256(utf8(chain_id)) (32B) ‖ sha256(request_body) (32B) ‖ sha256(response_body) (32B) ‖ timestamp_ms (8B LE)`. The chain id is an opaque string — `42161`, `0x89`, TON's `-239` are all hashed as UTF-8 bytes, never parsed numerically. |
-| `vRPC-Signature-MLDSA` | Standard base64 (RFC 4648 §4, with padding; 6172 chars) of a 4627-byte ML-DSA-87 (FIPS 204) signature over the **same** 104-byte pre-image: deterministic variant, empty context string. The parameter set is ML-DSA-87, fixed by the attested `mldsaPubkey` length (2592 B); the header name carries no level. Its key is `mldsaPubkey` from `/attestation`. Since v0.6.0. |
+| `vRPC-Signature-MLDSA` | Standard base64 (RFC 4648 §4, with padding; 6172 chars) of a 4627-byte ML-DSA-87 (FIPS 204) signature over the **same** 104-byte pre-image: deterministic variant, empty context string. The parameter set is ML-DSA-87, fixed by the attested key length (2592 B); the header name carries no level. Its key is `pubkey` from a `?v=2` `/attestation`. Since v0.6.0. |
 
 The pre-image hashes the request body bytes the client sent (verbatim) and the **content-decoded** response body (the upstream's plaintext, before any client-facing compression). To verify:
 
-1. Fetch and validate `/attestation`; extract `pubkey`.
+1. Fetch and validate `/attestation` (v1 for the Ed25519 key, `?v=2` for the ML-DSA-87 key); extract `pubkey`.
 2. For each response: if `Content-Encoding: gzip` is set, decode the body first. Rebuild the pre-image from the request body you sent, the **content-decoded** response body, the `vRPC-Timestamp` value, and `sha256(utf8(chain_id))` at `[0..32]`. The verifier learns the chain id string out-of-band (its own config); no new wire headers.
-3. Ed25519-verify `vRPC-Signature` against the pre-image and `pubkey`.
-4. Post-quantum verifiers also ML-DSA-87-verify `vRPC-Signature-MLDSA` against the same pre-image and `mldsaPubkey` from a `?v=2` attestation (see below), and reject the response unless both signatures verify.
+3. v1 verifiers: Ed25519-verify `vRPC-Signature` against the pre-image and `pubkey` from a v1 attestation.
+4. Post-quantum verifiers: ML-DSA-87-verify `vRPC-Signature-MLDSA` against the same pre-image and `pubkey` from a `?v=2` attestation (see below), and reject the response unless that signature verifies.
 
 **Version gate (breaking change):** this contract replaces the previous 80-byte pre-image (`chain_id` u64 LE at `[0..8]`). There is no dual-accept — verifiers must build the matching 104-byte pre-image (SDK ≥ next minor). Deployed nodes keep the old image until their compose is updated; upgrade the node's sidecar image and the verifier SDK together.
 
@@ -106,7 +106,7 @@ Standard HTTP clients (`fetch`/browsers) auto-decode `Content-Encoding` before e
 
 `GET /attestation?nonce=<hex>` returns a TDX quote bound to `REPORTDATA = signing_pubkey || user_nonce`. The caller MUST supply a 32-byte nonce as a freshness challenge; the enclave produces a fresh quote against it on every call (no caching).
 
-`GET /attestation?nonce=<hex>&v=2` (since v0.6.0) binds both signing keys instead: `REPORTDATA = SHA-256("vRPC-REPORTDATA-v2" ‖ ed25519_pubkey (32B) ‖ mldsa_pubkey (2592B)) ‖ user_nonce`. The tag is the 18 ASCII bytes of `vRPC-REPORTDATA-v2`, with no length prefix. A verifier recomputes the hash from `pubkey` and `mldsaPubkey` in the response and compares it with `REPORTDATA[0..32]`. `v=1` or no `v` keeps the original layout.
+`GET /attestation?nonce=<hex>&v=2` (since v0.6.0) binds the ML-DSA-87 key instead: `REPORTDATA = SHA-256("vRPC-REPORTDATA-v2" ‖ mldsa_pubkey (2592B)) ‖ user_nonce`. v2 vouches only for the ML-DSA key; the Ed25519 key and the Ankr Confidential RPC encryption key are attested by v1. The tag is the 18 ASCII bytes of `vRPC-REPORTDATA-v2`, with no length prefix. A verifier recomputes the hash from `pubkey` in the response and compares it with `REPORTDATA[0..32]`. `v=1` or no `v` keeps the original layout and the 0.5.2 response. A v2 client must check `reportDataVersion == 2` and a 2592-byte `pubkey`: a proxy that drops the `v` parameter gets a v1 response.
 
 Missing or malformed nonce, or a `v` other than `1` or `2`, returns `400 Bad Request`.
 
@@ -143,9 +143,8 @@ Response:
 | `quote.event_log` | Hex-encoded RTMR event log (bare hex). Reconstructs the launch measurement that the quote attests over. |
 | `quote.report_data` | Echo of REPORTDATA bound into the quote (bare hex). |
 | `quote.vm_config` | Hex-encoded VM configuration. Empty unless the agent supplies it. |
-| `pubkey` | Sidecar Ed25519 signing pubkey (32 raw bytes, `0x`-prefixed hex). Identical to the `vRPC-Pubkey` value on every signed response. |
-| `mldsaPubkey` | Sidecar ML-DSA-87 signing pubkey (2592 raw bytes, `0x`-prefixed hex). Verifies `vRPC-Signature-MLDSA`. Present for every `v`. Since v0.6.0. |
-| `reportDataVersion` | `1` or `2`: the REPORTDATA layout this quote is bound to. Since v0.6.0. |
+| `pubkey` | The key the quote binds, `0x`-prefixed hex. v1: the Ed25519 signing pubkey (32 B), identical to `vRPC-Pubkey` on every signed response. v2: the ML-DSA-87 signing pubkey (2592 B), verifies `vRPC-Signature-MLDSA`. |
+| `reportDataVersion` | `2`; present only on a v2 response. A v1 response has no such field. Since v0.6.0. |
 | `composeHash` | `app-compose.json` hash reported by the dstack-guest-agent. Anchors the deployed image to a known, auditable compose file. |
 | `app_compose` | Raw `app-compose.json` text, verbatim from `dstack info` (`tcb_info.app_compose`) — the **preimage** of `composeHash`: `sha256(utf8(app_compose)) == composeHash`, with **no canonicalization** (dstack hashes the raw bytes). Lets a verifier recompute the compose hash and replay it into RTMR3 from a single `/attestation` fetch, without a separate `/info` call. Empty when no compose is bound (e.g. the simulator with `--allow-empty-compose-hash`). |
 
