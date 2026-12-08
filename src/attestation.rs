@@ -79,7 +79,8 @@ pub struct AttestationResponse {
     /// Raw dstack `GetQuote` response (nested verbatim). All hex strings are
     /// bare — no `0x` prefix — matching the dstack-guest-agent wire format.
     pub quote: GetQuoteResponse,
-    /// Sidecar signing pubkey (32 raw bytes), hex-encoded, `0x`-prefixed.
+    /// Public key the quote binds, hex-encoded, `0x`-prefixed: the Ed25519
+    /// key (32 B) for v1, the ML-DSA-87 key (2592 B) for v2.
     pub pubkey: String,
     /// `app-compose.json` content hash from `dstack info`. Empty if unset by
     /// the simulator.
@@ -87,12 +88,9 @@ pub struct AttestationResponse {
     pub compose_hash: String,
     /// Raw `app-compose.json` text — the preimage of `composeHash`.
     pub app_compose: String,
-    /// ML-DSA-87 signing pubkey (2592 raw bytes), hex-encoded, `0x`-prefixed.
-    #[serde(rename = "mldsaPubkey")]
-    pub mldsa_pubkey: String,
-    /// REPORTDATA layout this quote is bound to: 1 or 2.
-    #[serde(rename = "reportDataVersion")]
-    pub report_data_version: u8,
+    /// `Some(2)` for v2; `None` for v1, whose JSON keeps the 0.5.2 field set.
+    #[serde(rename = "reportDataVersion", skip_serializing_if = "Option::is_none")]
+    pub report_data_version: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -164,9 +162,17 @@ impl AttestationState {
         nonce: [u8; 32],
         version: ReportDataVersion,
     ) -> Result<AttestationResponse> {
-        let report_data = match version {
-            ReportDataVersion::V1 => build_report_data(self.inner.signing_pubkey, nonce),
-            ReportDataVersion::V2 => build_report_data_v2(&self.inner.mldsa_pubkey, nonce),
+        let (report_data, pubkey, report_data_version) = match version {
+            ReportDataVersion::V1 => (
+                build_report_data(self.inner.signing_pubkey, nonce),
+                prefixed_hex(&self.inner.signing_pubkey),
+                None,
+            ),
+            ReportDataVersion::V2 => (
+                build_report_data_v2(&self.inner.mldsa_pubkey, nonce),
+                self.inner.mldsa_pubkey_hex.clone(),
+                Some(version.as_u8()),
+            ),
         };
         let quote = self
             .inner
@@ -176,11 +182,10 @@ impl AttestationState {
             .context("dstack get_quote")?;
         Ok(AttestationResponse {
             quote,
-            pubkey: prefixed_hex(&self.inner.signing_pubkey),
+            pubkey,
             compose_hash: self.inner.compose_hash.clone(),
             app_compose: self.inner.app_compose.clone(),
-            mldsa_pubkey: self.inner.mldsa_pubkey_hex.clone(),
-            report_data_version: version.as_u8(),
+            report_data_version,
         })
     }
 }
@@ -307,8 +312,7 @@ mod tests {
             pubkey: "0xabcd".into(),
             compose_hash: "feed".into(),
             app_compose: "{\"runner\":\"bash\"}".into(),
-            mldsa_pubkey: "0x1234".into(),
-            report_data_version: 2,
+            report_data_version: Some(2),
         };
         let s = serde_json::to_string(&r).unwrap();
         // quote is the SDK object, nested, with bare-hex (no 0x prefix)
@@ -333,9 +337,28 @@ mod tests {
         assert!(!s.contains("\"appCompose\""));
         // no leftover top-level eventLog
         assert!(!s.contains("\"eventLog\""));
-        // post-quantum fields, camelCase
-        assert!(s.contains("\"mldsaPubkey\":\"0x1234\""));
         assert!(s.contains("\"reportDataVersion\":2"));
+        assert!(!s.contains("mldsaPubkey"));
+    }
+
+    #[test]
+    fn v1_attestation_response_keeps_the_0_5_2_field_set() {
+        let r = AttestationResponse {
+            quote: GetQuoteResponse {
+                quote: "dead".into(),
+                event_log: "beef".into(),
+                report_data: "cafe".into(),
+                vm_config: String::new(),
+            },
+            pubkey: "0xabcd".into(),
+            compose_hash: "feed".into(),
+            app_compose: "{}".into(),
+            report_data_version: None,
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["app_compose", "composeHash", "pubkey", "quote"]);
     }
 
     #[test]
