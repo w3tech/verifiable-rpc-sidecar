@@ -139,7 +139,7 @@ async fn bb3_attestation_valid_nonce() {
 /// other `v` is a 400.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn bb3b_attestation_v2_binds_both_keys() {
+async fn bb3b_attestation_v2_binds_only_mldsa_key() {
     use sha2::{Digest, Sha256};
     let acq = acquire_blackbox_sidecar().await;
     let s = acq.as_ref();
@@ -159,7 +159,6 @@ async fn bb3b_attestation_v2_binds_both_keys() {
     assert_eq!(ml.len(), 2592, "ML-DSA-87 pubkey is 2592 bytes");
     let mut h = Sha256::new();
     h.update(b"vRPC-REPORTDATA-v2");
-    h.update(&ed);
     h.update(&ml);
     let expected = format!("{}{nonce}", hex::encode(h.finalize()));
     assert_eq!(v["quote"]["report_data"].as_str().unwrap(), expected);

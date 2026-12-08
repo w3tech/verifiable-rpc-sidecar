@@ -14,8 +14,8 @@
 //! always bound into the quote.
 //!
 //! REPORTDATA v2 (`?v=2`) =
-//! `SHA-256("vRPC-REPORTDATA-v2" || ed25519_pubkey (32B) || mldsa_pubkey (2592B)) || user_nonce (32B)`
-//! — binds the ML-DSA-87 key too, for clients that verify both signatures.
+//! `SHA-256("vRPC-REPORTDATA-v2" || mldsa_pubkey (2592B)) || user_nonce (32B)`
+//! — binds only the ML-DSA-87 key; the Ed25519 key is attested by v1.
 //! Any other `v` → `400 Bad Request`.
 //!
 //! The caller MUST supply a 32-byte nonce as `?nonce=<hex>`. Missing or
@@ -40,7 +40,7 @@ use crate::util::prefixed_hex;
 pub const REPORT_DATA_LEN: usize = 64;
 pub const REPORT_DATA_PUBKEY_OFFSET: usize = 0;
 pub const REPORT_DATA_NONCE_OFFSET: usize = 32;
-/// Domain tag hashed in front of both public keys in REPORTDATA v2.
+/// Domain tag hashed in front of the ML-DSA public key in REPORTDATA v2.
 pub const REPORT_DATA_V2_TAG: &[u8] = b"vRPC-REPORTDATA-v2";
 
 /// Which REPORTDATA layout a quote is bound to.
@@ -166,9 +166,7 @@ impl AttestationState {
     ) -> Result<AttestationResponse> {
         let report_data = match version {
             ReportDataVersion::V1 => build_report_data(self.inner.signing_pubkey, nonce),
-            ReportDataVersion::V2 => {
-                build_report_data_v2(self.inner.signing_pubkey, &self.inner.mldsa_pubkey, nonce)
-            }
+            ReportDataVersion::V2 => build_report_data_v2(&self.inner.mldsa_pubkey, nonce),
         };
         let quote = self
             .inner
@@ -217,16 +215,11 @@ pub fn build_report_data(signing_pubkey: [u8; 32], user_nonce: [u8; 32]) -> [u8;
     out
 }
 
-/// Build REPORTDATA v2: `SHA-256(tag || ed25519_pubkey || mldsa_pubkey)`
-/// followed by the 32B caller-supplied nonce. Both keys are bound into the quote.
-pub fn build_report_data_v2(
-    signing_pubkey: [u8; 32],
-    mldsa_pubkey: &[u8],
-    user_nonce: [u8; 32],
-) -> [u8; REPORT_DATA_LEN] {
+/// Build REPORTDATA v2: `SHA-256(tag || mldsa_pubkey)` followed by the 32B
+/// caller-supplied nonce. Only the ML-DSA key is bound into the quote.
+pub fn build_report_data_v2(mldsa_pubkey: &[u8], user_nonce: [u8; 32]) -> [u8; REPORT_DATA_LEN] {
     let mut hasher = Sha256::new();
     hasher.update(REPORT_DATA_V2_TAG);
-    hasher.update(signing_pubkey);
     hasher.update(mldsa_pubkey);
     let binding: [u8; 32] = hasher.finalize().into();
     build_report_data(binding, user_nonce)
@@ -346,19 +339,27 @@ mod tests {
     }
 
     #[test]
-    fn report_data_v2_hashes_tag_and_both_keys_then_appends_nonce() {
-        let ed: [u8; 32] = [0xaa; 32];
+    fn report_data_v2_hashes_tag_and_mldsa_key_then_appends_nonce() {
         let ml = vec![0xcc; 2592];
         let nonce: [u8; 32] = [0xbb; 32];
-        let data = build_report_data_v2(ed, &ml, nonce);
+        let data = build_report_data_v2(&ml, nonce);
         let mut h = Sha256::new();
         h.update(b"vRPC-REPORTDATA-v2");
-        h.update(ed);
         h.update(&ml);
         let expected: [u8; 32] = h.finalize().into();
         assert_eq!(&data[..32], &expected);
         assert!(data[32..].iter().all(|&b| b == 0xbb));
-        assert_ne!(&data[..32], &build_report_data(ed, nonce)[..32]);
+
+        let mut with_ed = Sha256::new();
+        with_ed.update(b"vRPC-REPORTDATA-v2");
+        with_ed.update([0xaa; 32]);
+        with_ed.update(&ml);
+        let with_ed: [u8; 32] = with_ed.finalize().into();
+        assert_ne!(
+            &data[..32],
+            &with_ed,
+            "Ed25519 key must not be hashed into v2"
+        );
     }
 
     #[test]

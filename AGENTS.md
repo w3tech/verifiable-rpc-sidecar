@@ -40,7 +40,7 @@ Single-process HTTP server (`axum` + `hyper`). Boots, derives a TDX-attested key
 ```
 client ──HTTP──▶ [sidecar :8545] ──HTTP/HTTPS──▶ upstream
                        │
-                       ├─ /attestation  TDX quote, REPORTDATA = pubkey ‖ user_nonce (?v=2: sha256(tag ‖ pubkey ‖ mldsa_pubkey) ‖ user_nonce)
+                       ├─ /attestation  TDX quote, REPORTDATA = pubkey ‖ user_nonce (?v=2: sha256(tag ‖ mldsa_pubkey) ‖ user_nonce)
                        ├─ /info         dstack info() pass-through — testing only (no auth)
                        ├─ /confidential  Ankr Confidential RPC: decrypt, forward the inner request, encrypt + sign the answer
                        └─ *             byte-opaque proxy (inbound path+query appended to the upstream base) + Ed25519 and ML-DSA-87 sigs on response

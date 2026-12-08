@@ -58,7 +58,7 @@ Standard HTTP clients (`fetch`/browsers) auto-decode `Content-Encoding` before e
 
 `GET /attestation?nonce=<hex>` returns a TDX quote bound to `REPORTDATA = signing_pubkey || user_nonce`. The caller MUST supply a 32-byte nonce as a freshness challenge; the enclave produces a fresh quote against it on every call (no caching).
 
-`GET /attestation?nonce=<hex>&v=2` (since v0.6.0) binds both signing keys instead: `REPORTDATA = SHA-256("vRPC-REPORTDATA-v2" ‖ ed25519_pubkey (32B) ‖ mldsa_pubkey (2592B)) ‖ user_nonce`. The tag is the 18 ASCII bytes of `vRPC-REPORTDATA-v2`, with no length prefix. A verifier recomputes the hash from `pubkey` and `mldsaPubkey` in the response and compares it with `REPORTDATA[0..32]`. `v=1` or no `v` keeps the original layout.
+`GET /attestation?nonce=<hex>&v=2` (since v0.6.0) binds the ML-DSA-87 key instead: `REPORTDATA = SHA-256("vRPC-REPORTDATA-v2" ‖ mldsa_pubkey (2592B)) ‖ user_nonce`. v2 vouches only for the ML-DSA key; the Ed25519 key and the Ankr Confidential RPC encryption key are attested by v1. The tag is the 18 ASCII bytes of `vRPC-REPORTDATA-v2`, with no length prefix. A verifier recomputes the hash from `mldsaPubkey` in the response and compares it with `REPORTDATA[0..32]`. `v=1` or no `v` keeps the original layout.
 
 Missing or malformed nonce, or a `v` other than `1` or `2`, returns `400 Bad Request`.
 
