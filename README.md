@@ -12,6 +12,54 @@
   - **Local development:** the [Phala dstack simulator](https://docs.phala.com/dstack/local-development) exposing the same socket interface.
 - One HTTP or HTTPS upstream reachable from the sidecar. The inbound listener is plain HTTP only — TLS terminates outside the enclave for incoming traffic.
 
+## Pulling and verifying the image
+
+Released images are published publicly on GHCR. Pick a release tag from the
+[tags page](https://github.com/w3tech/verifiable-rpc-sidecar/tags):
+
+```bash
+IMAGE=ghcr.io/w3tech/verifiable-rpc-sidecar
+TAG=<release tag>
+docker pull "$IMAGE:$TAG"
+```
+
+Every image is signed with [cosign](https://github.com/sigstore/cosign) keyless
+(Sigstore/Fulcio via GitHub OIDC) by this repository's `publish.yml` workflow —
+no long-lived signing key. Verify provenance before running it:
+
+```bash
+# a specific release tag
+cosign verify "$IMAGE:$TAG" \
+  --certificate-identity "https://github.com/w3tech/verifiable-rpc-sidecar/.github/workflows/publish.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+```bash
+# or accept any GA release tag (regexp identity); rc tags are signed too but not matched
+cosign verify "$IMAGE:$TAG" \
+  --certificate-identity-regexp '^https://github\.com/w3tech/verifiable-rpc-sidecar/\.github/workflows/publish\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+A successful verify confirms the image was built and signed by this repo's
+release workflow. Images also carry SLSA build provenance and an SBOM:
+
+```bash
+docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Provenance}}'
+docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .SBOM}}'
+```
+
+For production, pin by immutable digest (tag is only a convenience label):
+
+```yaml
+image: ghcr.io/w3tech/verifiable-rpc-sidecar@sha256:<digest>
+```
+
+> Note: this verifies *who built the image*. The runtime trust guarantee —
+> that a specific approved image is actually running inside the TEE — comes from
+> the TDX quote returned by `/attestation`, which binds the signing pubkey and
+> the compose measurement.
+
 ## Calling the upstream
 
 The sidecar listens on `--listen-addr` (default `0.0.0.0:8545`). Send the same HTTP request you would send to the upstream directly — method, headers and body are forwarded byte-for-byte, and the request's path and query are appended to the configured `--upstream-url` base (e.g. base `http://127.0.0.1:43677` + inbound `GET /getConsensusBlock?limit=1` → `http://127.0.0.1:43677/getConsensusBlock?limit=1`). This makes path-based REST upstreams (TON HTTP API, Stellar Horizon) work through the sidecar, not just single-endpoint JSON-RPC. The sidecar appends three response headers (see below).
