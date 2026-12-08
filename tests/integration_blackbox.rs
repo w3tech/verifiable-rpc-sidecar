@@ -134,7 +134,7 @@ async fn bb3_attestation_valid_nonce() {
     }
 }
 
-/// BB3b — `/attestation?v=2` binds SHA-256(tag || ed25519 || ml-dsa-65) into
+/// BB3b — `/attestation?v=2` binds SHA-256(tag || ed25519 || ml-dsa-87) into
 /// REPORTDATA[0..32]; `v=1` and no `v` keep the Ed25519 pubkey there; any
 /// other `v` is a 400.
 #[tokio::test(flavor = "multi_thread")]
@@ -156,7 +156,7 @@ async fn bb3b_attestation_v2_binds_both_keys() {
     assert_eq!(v["reportDataVersion"], 2);
     let ed = decode_hex_0x(v["pubkey"].as_str().unwrap());
     let ml = decode_hex_0x(v["mldsaPubkey"].as_str().unwrap());
-    assert_eq!(ml.len(), 1952, "ML-DSA-65 pubkey is 1952 bytes");
+    assert_eq!(ml.len(), 2592, "ML-DSA-87 pubkey is 2592 bytes");
     let mut h = Sha256::new();
     h.update(b"vRPC-REPORTDATA-v2");
     h.update(&ed);

@@ -14,8 +14,8 @@
 //! always bound into the quote.
 //!
 //! REPORTDATA v2 (`?v=2`) =
-//! `SHA-256("vRPC-REPORTDATA-v2" || ed25519_pubkey (32B) || mldsa65_pubkey (1952B)) || user_nonce (32B)`
-//! — binds the ML-DSA-65 key too, for clients that verify both signatures.
+//! `SHA-256("vRPC-REPORTDATA-v2" || ed25519_pubkey (32B) || mldsa_pubkey (2592B)) || user_nonce (32B)`
+//! — binds the ML-DSA-87 key too, for clients that verify both signatures.
 //! Any other `v` → `400 Bad Request`.
 //!
 //! The caller MUST supply a 32-byte nonce as `?nonce=<hex>`. Missing or
@@ -87,7 +87,7 @@ pub struct AttestationResponse {
     pub compose_hash: String,
     /// Raw `app-compose.json` text — the preimage of `composeHash`.
     pub app_compose: String,
-    /// ML-DSA-65 signing pubkey (1952 raw bytes), hex-encoded, `0x`-prefixed.
+    /// ML-DSA-87 signing pubkey (2592 raw bytes), hex-encoded, `0x`-prefixed.
     #[serde(rename = "mldsaPubkey")]
     pub mldsa_pubkey: String,
     /// REPORTDATA layout this quote is bound to: 1 or 2.
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn report_data_v2_hashes_tag_and_both_keys_then_appends_nonce() {
         let ed: [u8; 32] = [0xaa; 32];
-        let ml = vec![0xcc; 1952];
+        let ml = vec![0xcc; 2592];
         let nonce: [u8; 32] = [0xbb; 32];
         let data = build_report_data_v2(ed, &ml, nonce);
         let mut h = Sha256::new();

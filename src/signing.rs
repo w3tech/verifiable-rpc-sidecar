@@ -27,7 +27,7 @@
 //! deferred design question, not needed for this guarantee.
 //!
 //! `SigningState` holds the Ed25519 keypair derived from dstack-KMS at boot,
-//! and an ML-DSA-65 (FIPS 204) keypair derived from the same 32-byte seed:
+//! and an ML-DSA-87 (FIPS 204) keypair derived from the same 32-byte seed:
 //! `xi = HKDF-SHA256(ikm = seed, salt = empty, info = MLDSA_KEY_INFO)`, then
 //! `ML-DSA.KeyGen_internal(xi)`. Both keys sign the same 104-byte pre-image;
 //! ML-DSA uses the deterministic variant with an empty context string.
@@ -41,7 +41,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey, SECRET_KEY_LENGTH};
 use hkdf::Hkdf;
-use ml_dsa::{MlDsa65, B32};
+use ml_dsa::{MlDsa87, B32};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -53,11 +53,11 @@ pub const REQ_HASH_OFFSET: usize = 32;
 pub const RESP_HASH_OFFSET: usize = 64;
 pub const TIMESTAMP_OFFSET: usize = 96;
 
-/// HKDF `info` that derives the ML-DSA-65 seed from the dstack seed.
-pub const MLDSA_KEY_INFO: &[u8] = b"vRPC ML-DSA-65 signing key v1";
-/// FIPS 204 ML-DSA-65 sizes.
-pub const MLDSA65_PUBKEY_LEN: usize = 1952;
-pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
+/// HKDF `info` that derives the ML-DSA-87 seed from the dstack seed.
+pub const MLDSA_KEY_INFO: &[u8] = b"vRPC ML-DSA-87 signing key v1";
+/// FIPS 204 ML-DSA-87 sizes.
+pub const MLDSA87_PUBKEY_LEN: usize = 2592;
+pub const MLDSA87_SIGNATURE_LEN: usize = 4627;
 
 /// Maximum byte length accepted for a chain id.
 const CHAIN_ID_MAX_LEN: usize = 64;
@@ -97,8 +97,8 @@ pub struct SigningState {
 
 struct SigningInner {
     signing_key: SigningKey,
-    mldsa_key: ml_dsa::SigningKey<MlDsa65>,
-    /// Encoded ML-DSA-65 public key, served by `/attestation`.
+    mldsa_key: ml_dsa::SigningKey<MlDsa87>,
+    /// Encoded ML-DSA-87 public key, served by `/attestation`.
     mldsa_pubkey: Vec<u8>,
     kem_secret: Zeroizing<[u8; 32]>,
     chain_id: String,
@@ -114,7 +114,7 @@ struct SigningInner {
 #[derive(Debug, Clone)]
 pub struct SignedResponse {
     pub signature: [u8; 64],
-    /// ML-DSA-65 signature over the same pre-image, `MLDSA65_SIGNATURE_LEN` bytes.
+    /// ML-DSA-87 signature over the same pre-image, `MLDSA87_SIGNATURE_LEN` bytes.
     pub mldsa_signature: Vec<u8>,
     pub timestamp_ms: u64,
     pub pubkey: [u8; 32],
@@ -130,7 +130,7 @@ impl SignedResponse {
     }
 
     /// Standard base64 with padding (RFC 4648 section 4) for the
-    /// `vRPC-Signature-MLDSA65` header: 4412 chars, a third smaller than hex.
+    /// `vRPC-Signature-MLDSA` header: 6172 chars, a third smaller than hex.
     pub fn mldsa_signature_b64(&self) -> String {
         BASE64.encode(&self.mldsa_signature)
     }
@@ -204,7 +204,7 @@ impl SigningState {
         &self.inner.pubkey_hex
     }
 
-    /// Encoded ML-DSA-65 public key (`MLDSA65_PUBKEY_LEN` bytes).
+    /// Encoded ML-DSA-87 public key (`MLDSA87_PUBKEY_LEN` bytes).
     pub fn mldsa_pubkey_bytes(&self) -> &[u8] {
         &self.inner.mldsa_pubkey
     }
@@ -246,7 +246,7 @@ impl SigningState {
             .mldsa_key
             .expanded_key()
             .sign_deterministic(&pre_image, &[])
-            .map_err(|_| anyhow!("ML-DSA-65 signing failed"))?
+            .map_err(|_| anyhow!("ML-DSA-87 signing failed"))?
             .encode()
             .to_vec();
         Ok(SignedResponse {
@@ -290,14 +290,14 @@ pub(crate) fn now_ms() -> Result<u64> {
     u64::try_from(d.as_millis()).context("clock overflow > u64 ms")
 }
 
-fn derive_mldsa_key(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<ml_dsa::SigningKey<MlDsa65>> {
+fn derive_mldsa_key(seed: &[u8; SECRET_KEY_LENGTH]) -> Result<ml_dsa::SigningKey<MlDsa87>> {
     let mut xi = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, seed)
         .expand(MLDSA_KEY_INFO, xi.as_mut())
         .map_err(|_| anyhow!("HKDF expand for the ML-DSA seed failed"))?;
-    let key = ml_dsa::SigningKey::<MlDsa65>::from_seed(&B32::from(*xi));
-    if key.as_ref().encode().len() != MLDSA65_PUBKEY_LEN {
-        return Err(anyhow!("ML-DSA-65 public key has an unexpected length"));
+    let key = ml_dsa::SigningKey::<MlDsa87>::from_seed(&B32::from(*xi));
+    if key.as_ref().encode().len() != MLDSA87_PUBKEY_LEN {
+        return Err(anyhow!("ML-DSA-87 public key has an unexpected length"));
     }
     Ok(key)
 }
@@ -355,10 +355,10 @@ mod tests {
         );
     }
 
-    fn mldsa_verifying_key(state: &SigningState) -> ml_dsa::VerifyingKey<MlDsa65> {
-        let enc = ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(state.mldsa_pubkey_bytes())
-            .expect("1952-byte ML-DSA-65 public key");
-        ml_dsa::VerifyingKey::<MlDsa65>::decode(&enc)
+    fn mldsa_verifying_key(state: &SigningState) -> ml_dsa::VerifyingKey<MlDsa87> {
+        let enc = ml_dsa::EncodedVerifyingKey::<MlDsa87>::try_from(state.mldsa_pubkey_bytes())
+            .expect("2592-byte ML-DSA-87 public key");
+        ml_dsa::VerifyingKey::<MlDsa87>::decode(&enc)
     }
 
     #[test]
@@ -366,12 +366,12 @@ mod tests {
         let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
         let (req, resp) = (b"{\"id\":1}".as_slice(), b"{\"result\":\"0x1\"}".as_slice());
         let signed = state.sign_with_timestamp(req, resp, 42).unwrap();
-        assert_eq!(state.mldsa_pubkey_bytes().len(), MLDSA65_PUBKEY_LEN);
-        assert_eq!(signed.mldsa_signature.len(), MLDSA65_SIGNATURE_LEN);
-        assert_eq!(signed.mldsa_signature_b64().len(), 4412);
+        assert_eq!(state.mldsa_pubkey_bytes().len(), MLDSA87_PUBKEY_LEN);
+        assert_eq!(signed.mldsa_signature.len(), MLDSA87_SIGNATURE_LEN);
+        assert_eq!(signed.mldsa_signature_b64().len(), 6172);
 
         let pre = build_pre_image(&sha256(b"1"), &sha256(req), &sha256(resp), 42);
-        let sig = ml_dsa::Signature::<MlDsa65>::try_from(signed.mldsa_signature.as_slice())
+        let sig = ml_dsa::Signature::<MlDsa87>::try_from(signed.mldsa_signature.as_slice())
             .expect("decodable signature");
         let vk = mldsa_verifying_key(&state);
         assert!(vk.verify_with_context(&pre, &[], &sig));
@@ -402,13 +402,41 @@ mod tests {
 
     #[test]
     fn mldsa_key_derivation_is_pinned() {
-        // Pins HKDF-SHA256(seed, info = MLDSA_KEY_INFO) -> ML-DSA-65 KeyGen_internal:
+        // Pins HKDF-SHA256(seed, info = MLDSA_KEY_INFO) -> ML-DSA-87 KeyGen_internal:
         // a change here re-keys every deployed node.
         let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
         assert_eq!(
             hex::encode(sha256(state.mldsa_pubkey_bytes())),
-            "2cf2442cc84de8b342d206505084af35ac25f2dfc3d71d338d55c1eedf699c48"
+            "972966a18c76f6fc7e00c8f351d32a2ee9ee2bb5121b80a1880f256e8f0c0942"
         );
+    }
+
+    #[test]
+    fn mldsa_matches_noble_post_quantum() {
+        // Generated with @noble/post-quantum 0.7.1 ml_dsa87: deterministic, empty context.
+        const NOBLE_PUBKEY_SHA256: &str =
+            "972966a18c76f6fc7e00c8f351d32a2ee9ee2bb5121b80a1880f256e8f0c0942";
+        const NOBLE_SIGNATURE_SHA256: &str =
+            "1f750f7eff4ffe7d7adeab6a2dea54fe14cb83c32414067231d1a4cef5e752db";
+        const NOBLE_SIGNATURE_B64: &str = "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";
+
+        let state = SigningState::from_seed(TEST_SEED, "1").unwrap();
+        let (req, resp) = (b"{\"id\":1}".as_slice(), b"{\"result\":\"0x1\"}".as_slice());
+        let signed = state.sign_with_timestamp(req, resp, 42).unwrap();
+        assert_eq!(
+            hex::encode(sha256(state.mldsa_pubkey_bytes())),
+            NOBLE_PUBKEY_SHA256
+        );
+        assert_eq!(
+            hex::encode(sha256(&signed.mldsa_signature)),
+            NOBLE_SIGNATURE_SHA256
+        );
+
+        let noble_sig = BASE64.decode(NOBLE_SIGNATURE_B64).unwrap();
+        assert_eq!(hex::encode(sha256(&noble_sig)), NOBLE_SIGNATURE_SHA256);
+        let sig = ml_dsa::Signature::<MlDsa87>::try_from(noble_sig.as_slice()).unwrap();
+        let pre = build_pre_image(&sha256(b"1"), &sha256(req), &sha256(resp), 42);
+        assert!(mldsa_verifying_key(&state).verify_with_context(&pre, &[], &sig));
     }
 
     #[test]

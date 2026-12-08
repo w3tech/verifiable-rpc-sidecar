@@ -189,7 +189,7 @@ fn build_confidential_response(
         .header("vRPC-Signature", signed.signature_hex())
         .header("vRPC-Timestamp", signed.timestamp_ms.to_string())
         .header("vRPC-Pubkey", signed.pubkey_hex())
-        .header("vRPC-Signature-MLDSA65", signed.mldsa_signature_b64())
+        .header("vRPC-Signature-MLDSA", signed.mldsa_signature_b64())
         .header("vRPC-Batch-Size", batch_size.to_string())
         .body(Body::from(outer_resp))
         .unwrap_or_else(|_| plaintext_500())

@@ -1,6 +1,6 @@
 # rpc-attest-sidecar
 
-Rust sidecar that signs HTTP responses with Intel TDX-attested Ed25519 and ML-DSA-65 keys — clients verify the signature against a TDX quote to prove the response came from an approved upstream image inside an enclave (Phala dstack). See [README.md](./README.md) for end-user docs and curl examples.
+Rust sidecar that signs HTTP responses with Intel TDX-attested Ed25519 and ML-DSA-87 keys — clients verify the signature against a TDX quote to prove the response came from an approved upstream image inside an enclave (Phala dstack). See [README.md](./README.md) for end-user docs and curl examples.
 
 ## Commands
 
@@ -43,7 +43,7 @@ client ──HTTP──▶ [sidecar :8545] ──HTTP/HTTPS──▶ upstream
                        ├─ /attestation  TDX quote, REPORTDATA = pubkey ‖ user_nonce (?v=2: sha256(tag ‖ pubkey ‖ mldsa_pubkey) ‖ user_nonce)
                        ├─ /info         dstack info() pass-through — testing only (no auth)
                        ├─ /confidential  Ankr Confidential RPC: decrypt, forward the inner request, encrypt + sign the answer
-                       └─ *             byte-opaque proxy (inbound path+query appended to the upstream base) + Ed25519 and ML-DSA-65 sigs on response
+                       └─ *             byte-opaque proxy (inbound path+query appended to the upstream base) + Ed25519 and ML-DSA-87 sigs on response
 ```
 
 Boot order (`src/main.rs`):
@@ -62,7 +62,7 @@ Boot order (`src/main.rs`):
 | `src/lib.rs` | Module re-exports for the library crate |
 | `src/config.rs` | CLI flags + env config (clap-derive) |
 | `src/server.rs` | `axum::Router` wiring, `AppState` shared across handlers |
-| `src/signing.rs` | `SigningState` (Ed25519 key, and the ML-DSA-65 key derived from the same seed by HKDF (hash-based key derivation)), canonical 104-byte pre-image (`sha256(chain_id)` ‖ req ‖ resp hashes ‖ ts), string chain-id validation, `now_ms` clock guard |
+| `src/signing.rs` | `SigningState` (Ed25519 key, and the ML-DSA-87 key derived from the same seed by HKDF (hash-based key derivation)), canonical 104-byte pre-image (`sha256(chain_id)` ‖ req ‖ resp hashes ‖ ts), string chain-id validation, `now_ms` clock guard |
 | `src/attestation.rs` | `/attestation` handler — quote bound to caller-supplied nonce + signing pubkey; also `/info` handler — serves `dstack.info()` JSON cached at boot |
 | `src/proxy.rs` | Byte-opaque pass-through proxy — `upstream_uri` (configured base + inbound path+query), RFC 7230 §6.1 hop-by-hop filter, per-request body cap, forces Accept-Encoding: identity on the upstream leg |
 | `src/confidential.rs` | `/confidential` handler for Ankr Confidential RPC — batch limit, bounded upstream call via `src/confidential/upstream.rs`, sealed and signed answer, one outcome log line; inner request rules and batch count in `src/confidential/inner.rs` |
