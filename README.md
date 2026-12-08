@@ -43,10 +43,10 @@ Every proxied response — any path other than `/attestation` and `/info`, which
 
 The pre-image hashes the request body bytes the client sent (verbatim) and the **content-decoded** response body (the upstream's plaintext, before any client-facing compression). To verify:
 
-1. Fetch and validate `/attestation`; extract `pubkey`.
+1. Fetch and validate `/attestation` (v1 for the Ed25519 key, `?v=2` for the ML-DSA-87 key); extract `pubkey`.
 2. For each response: if `Content-Encoding: gzip` is set, decode the body first. Rebuild the pre-image from the request body you sent, the **content-decoded** response body, the `vRPC-Timestamp` value, and `sha256(utf8(chain_id))` at `[0..32]`. The verifier learns the chain id string out-of-band (its own config); no new wire headers.
-3. Ed25519-verify `vRPC-Signature` against the pre-image and `pubkey`.
-4. Post-quantum verifiers also ML-DSA-87-verify `vRPC-Signature-MLDSA` against the same pre-image and `pubkey` from a `?v=2` attestation (see below), and reject the response unless both signatures verify.
+3. v1 verifiers: Ed25519-verify `vRPC-Signature` against the pre-image and `pubkey` from a v1 attestation.
+4. Post-quantum verifiers: ML-DSA-87-verify `vRPC-Signature-MLDSA` against the same pre-image and `pubkey` from a `?v=2` attestation (see below), and reject the response unless that signature verifies.
 
 **Version gate (breaking change):** this contract replaces the previous 80-byte pre-image (`chain_id` u64 LE at `[0..8]`). There is no dual-accept — verifiers must build the matching 104-byte pre-image (SDK ≥ next minor). Deployed nodes keep the old image until their compose is updated; upgrade the node's sidecar image and the verifier SDK together.
 
