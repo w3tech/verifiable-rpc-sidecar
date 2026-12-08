@@ -134,12 +134,13 @@ async fn bb3_attestation_valid_nonce() {
     }
 }
 
-/// BB3b — `/attestation?v=2` returns the ML-DSA-87 key as `pubkey` and binds
-/// SHA-256(tag || ml-dsa-87) into REPORTDATA[0..32]; `v=1` keeps the 0.5.2
-/// response with the Ed25519 pubkey; any other `v` is a 400.
+/// BB3b — `/attestation?v=2` returns the ML-DSA-87 key as `pubkey`, the X-Wing
+/// key as `encryptionPubkey`, and binds SHA-256(tag || ml-dsa-87 || x-wing) into
+/// REPORTDATA[0..32]; `v=1` keeps the 0.5.2 response with the Ed25519 pubkey;
+/// any other `v` is a 400.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn bb3b_attestation_v2_binds_only_mldsa_key() {
+async fn bb3b_attestation_v2_binds_the_post_quantum_keys() {
     use sha2::{Digest, Sha256};
     let acq = acquire_blackbox_sidecar().await;
     let s = acq.as_ref();
@@ -157,9 +158,12 @@ async fn bb3b_attestation_v2_binds_only_mldsa_key() {
     assert!(v.get("mldsaPubkey").is_none());
     let ml = decode_hex_0x(v["pubkey"].as_str().unwrap());
     assert_eq!(ml.len(), 2592, "ML-DSA-87 pubkey is 2592 bytes");
+    let xw = decode_hex_0x(v["encryptionPubkey"].as_str().unwrap());
+    assert_eq!(xw.len(), 1216, "X-Wing pubkey is 1216 bytes");
     let mut h = Sha256::new();
     h.update(b"vRPC-REPORTDATA-v2");
     h.update(&ml);
+    h.update(&xw);
     let expected = format!("{}{nonce}", hex::encode(h.finalize()));
     assert_eq!(v["quote"]["report_data"].as_str().unwrap(), expected);
 
@@ -172,6 +176,7 @@ async fn bb3b_attestation_v2_binds_only_mldsa_key() {
     let v1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
     assert!(v1.get("reportDataVersion").is_none());
     assert!(v1.get("mldsaPubkey").is_none());
+    assert!(v1.get("encryptionPubkey").is_none());
     let ed = decode_hex_0x(v1["pubkey"].as_str().unwrap());
     assert_eq!(ed.len(), 32);
     assert_eq!(

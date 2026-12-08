@@ -116,6 +116,7 @@ async fn bootstrap_tdx_identity(
         dstack,
         signing.pubkey_bytes(),
         signing.mldsa_pubkey_bytes().to_vec(),
+        signing.xwing_pubkey_bytes().to_vec(),
         config.allow_empty_compose_hash,
     )
     .await

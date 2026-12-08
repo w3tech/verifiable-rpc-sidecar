@@ -268,6 +268,54 @@ pub async fn acquire_blackbox_sidecar() -> SidecarAcquisition {
 /// Resolve the sidecar's signing pubkey by hitting `/attestation` with a
 /// zero nonce. Works against any running sidecar — used by the external-mode
 /// branch of `acquire_blackbox_sidecar`.
+/// Post-quantum keys of `/attestation?v=2`, returned only once the quote's
+/// REPORTDATA is checked to bind both of them and the nonce.
+pub struct AttestedV2Keys {
+    pub mldsa: Vec<u8>,
+    pub xwing: Vec<u8>,
+}
+
+pub async fn fetch_v2_keys_from_attestation(base_url: &str) -> TestResult<AttestedV2Keys> {
+    use sha2::{Digest, Sha256};
+    let nonce = "ab".repeat(32);
+    let resp = get(
+        &http_client(),
+        &format!(
+            "{}/attestation?nonce={nonce}&v=2",
+            base_url.trim_end_matches('/')
+        ),
+    )
+    .await?;
+    if !resp.status.is_success() {
+        return Err(format!("GET /attestation?v=2 returned {}", resp.status));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(to_err)?;
+    if v["reportDataVersion"] != 2 {
+        return Err(format!("reportDataVersion is {}", v["reportDataVersion"]));
+    }
+    let field = |name: &str, len: usize| -> TestResult<Vec<u8>> {
+        let bytes = decode_hex_0x(v[name].as_str().ok_or(format!("missing {name}"))?);
+        if bytes.len() != len {
+            return Err(format!("{name} must be {len}B, got {}", bytes.len()));
+        }
+        Ok(bytes)
+    };
+    let mldsa = field("pubkey", 2592)?;
+    let xwing = field("encryptionPubkey", 1216)?;
+    let mut h = Sha256::new();
+    h.update(b"vRPC-REPORTDATA-v2");
+    h.update(&mldsa);
+    h.update(&xwing);
+    let expected = format!("{}{nonce}", hex::encode(h.finalize()));
+    if v["quote"]["report_data"].as_str() != Some(expected.as_str()) {
+        return Err(format!(
+            "REPORTDATA {} does not bind the v2 keys",
+            v["quote"]["report_data"]
+        ));
+    }
+    Ok(AttestedV2Keys { mldsa, xwing })
+}
+
 pub async fn fetch_pubkey_from_attestation(base_url: &str) -> TestResult<[u8; 32]> {
     let client = http_client();
     let nonce = format!("0x{}", "00".repeat(32));
@@ -655,6 +703,32 @@ pub fn verify_signed_response(
     Ok(())
 }
 
+/// Post-quantum check: ML-DSA-87-verify `vRPC-Signature-MLDSA` with the key
+/// taken from `/attestation?v=2`.
+pub fn verify_mldsa_response(
+    chain_id: &str,
+    request_body: &[u8],
+    resp: &HttpResponse,
+    mldsa_pubkey: &[u8],
+) -> TestResult<()> {
+    use base64::Engine as _;
+    use ml_dsa::MlDsa87;
+    let sig = base64::engine::general_purpose::STANDARD
+        .decode(header_str(&resp.headers, "vrpc-signature-mldsa"))
+        .map_err(to_err)?;
+    let sig = ml_dsa::Signature::<MlDsa87>::try_from(sig.as_slice()).map_err(to_err)?;
+    let enc = ml_dsa::EncodedVerifyingKey::<MlDsa87>::try_from(mldsa_pubkey).map_err(to_err)?;
+    let ts_ms: u64 = header_str(&resp.headers, "vrpc-timestamp")
+        .parse()
+        .map_err(to_err)?;
+    let pre = build_pre_image(chain_id, request_body, &resp.body, ts_ms);
+    if ml_dsa::VerifyingKey::<MlDsa87>::decode(&enc).verify_with_context(&pre, &[], &sig) {
+        Ok(())
+    } else {
+        Err("ML-DSA-87 signature does not verify".into())
+    }
+}
+
 // ===== Mock upstream =====
 
 pub struct MockUpstream {
@@ -827,11 +901,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use aes_gcm::aead::{Aead as _, KeyInit};
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::kem::{X25519HkdfSha256, XWingRejectNonContrib};
 use hpke::{Deserializable, OpModeS, Serializable};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const CONFIDENTIAL_HDR: [u8; 7] = [0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x02];
+pub const XWING_HDR: [u8; 7] = [0x01, 0x64, 0x7a, 0x00, 0x01, 0x00, 0x02];
 
 struct OsRng;
 
@@ -904,18 +979,35 @@ pub fn bhttp_request(
     out
 }
 
-pub fn confidential_info() -> Vec<u8> {
+fn info_for(hdr: &[u8; 7]) -> Vec<u8> {
     let mut info = b"message/bhttp request\x00".to_vec();
-    info.extend_from_slice(&CONFIDENTIAL_HDR);
+    info.extend_from_slice(hdr);
     info
 }
 
+pub fn confidential_info() -> Vec<u8> {
+    info_for(&CONFIDENTIAL_HDR)
+}
+
 pub fn seal_confidential(pk_r: &[u8; 32], bhttp: &[u8]) -> (Vec<u8>, ConfidentialClient) {
-    let pk = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(pk_r).expect("pkR");
-    let (enc, mut ctx) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
+    seal_kem::<X25519HkdfSha256>(&CONFIDENTIAL_HDR, pk_r, bhttp)
+}
+
+/// Seal to the X-Wing key served as `encryptionPubkey` by `/attestation?v=2`.
+pub fn seal_confidential_xwing(pk_r: &[u8], bhttp: &[u8]) -> (Vec<u8>, ConfidentialClient) {
+    seal_kem::<XWingRejectNonContrib>(&XWING_HDR, pk_r, bhttp)
+}
+
+fn seal_kem<K: hpke::Kem>(
+    hdr: &[u8; 7],
+    pk_r: &[u8],
+    bhttp: &[u8],
+) -> (Vec<u8>, ConfidentialClient) {
+    let pk = K::PublicKey::from_bytes(pk_r).expect("pkR");
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, K>(
         &OpModeS::Base,
         &pk,
-        &confidential_info(),
+        &info_for(hdr),
         &mut OsRng,
     )
     .expect("hpke sender");
@@ -924,7 +1016,7 @@ pub fn seal_confidential(pk_r: &[u8; 32], bhttp: &[u8]) -> (Vec<u8>, Confidentia
     ctx.export(b"message/bhttp response", &mut secret)
         .expect("hpke export");
     let enc = enc.to_bytes().to_vec();
-    let mut body = CONFIDENTIAL_HDR.to_vec();
+    let mut body = hdr.to_vec();
     body.extend_from_slice(&enc);
     body.extend_from_slice(&ct);
     (body, ConfidentialClient { enc, secret })

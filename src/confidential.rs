@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use self::inner::{batch_size, decode_inner, encode_response, encode_with_nonce, InnerResponse};
 use self::upstream::call_upstream;
-use crate::envelope::{ResponseContext, RESPONSE_NONCE_LEN};
+use crate::envelope::{KemKind, ResponseContext, RESPONSE_NONCE_LEN};
 use crate::proxy::UpstreamClient;
 use crate::server::AppState;
 use crate::signing::{SignedResponse, SigningState};
@@ -122,6 +122,8 @@ impl OutcomeClass {
 
 struct Outcome {
     class: OutcomeClass,
+    /// `None` until a request is decapsulated.
+    kem: Option<KemKind>,
     inner_status: u16,
     batch_size: usize,
     request_bytes: usize,
@@ -133,6 +135,7 @@ impl Outcome {
     fn plaintext(class: OutcomeClass, request_bytes: usize, response_bytes: usize) -> Self {
         Self {
             class,
+            kem: None,
             inner_status: 0,
             batch_size: 0,
             request_bytes,
@@ -145,6 +148,7 @@ impl Outcome {
 fn log_outcome(o: &Outcome, status: u16, total_ms: u64) {
     tracing::info!(
         outcome = o.class.as_str(),
+        kem = o.kem.map_or("none", KemKind::as_str),
         status,
         inner_status = o.inner_status,
         batch_size = o.batch_size,
@@ -304,8 +308,9 @@ fn seal_inner(
     }
 }
 
-fn unsealable(request_bytes: usize, batch_size: usize, upstream_ms: u64) -> Outcome {
+fn unsealable(kem: KemKind, request_bytes: usize, batch_size: usize, upstream_ms: u64) -> Outcome {
     Outcome {
+        kem: Some(kem),
         batch_size,
         upstream_ms,
         ..Outcome::plaintext(OutcomeClass::Unsealable, request_bytes, 0)
@@ -364,18 +369,20 @@ async fn sealed_exchange(
         )
     })?;
     let plaintext = Zeroizing::new(plaintext);
+    let kem = ctx.kem();
     let mut nonce = [0u8; RESPONSE_NONCE_LEN];
     if getrandom::fill(&mut nonce).is_err() || crate::signing::now_ms().is_err() {
-        return Err(unsealable(request_bytes, 0, 0));
+        return Err(unsealable(kem, request_bytes, 0, 0));
     }
     let call = run_inner(upstream, cfg, plaintext).await;
-    let failed = || unsealable(request_bytes, call.batch_size, call.upstream_ms);
+    let failed = || unsealable(kem, request_bytes, call.batch_size, call.upstream_ms);
     let sealed = seal_inner(ctx, &nonce, call.result).ok_or_else(failed)?;
     let signed = signer
         .sign(&outer_req, &sealed.body)
         .map_err(|_| failed())?;
     let outcome = Outcome {
         class: sealed.class,
+        kem: Some(kem),
         inner_status: sealed.inner_status,
         batch_size: call.batch_size,
         request_bytes,
