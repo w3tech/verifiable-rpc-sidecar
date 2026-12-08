@@ -25,18 +25,32 @@ the static musl image and its license expression includes `OpenSSL`, which
 cross-implementation check against `@noble/post-quantum` (the SDK's verifier)
 cover the main risks; swapping the crate later does not change the wire format.
 
+**x-wing 0.1.1 and ml-kem 0.3.4** (SHARK-4503), reached through `hpke`'s
+`mlkem` feature, decapsulate the post-quantum Ankr Confidential RPC suite:
+X-Wing (MLKEM768-X25519, KEM `0x647a`) with a 32-byte private key the sidecar
+derives with HKDF-SHA256 from the dstack seed. The sidecar uses
+`hpke::kem::XWingRejectNonContrib`, which refuses an all-zero X25519 shared
+secret like the DHKEM(X25519) suite does. License Apache-2.0 OR MIT; RustCrypto
+KEMs team, <https://github.com/RustCrypto/KEMs>; x-wing released 2026-10-01,
+MSRV 1.85; ml-kem released 2026-10-31, MSRV 1.87. Neither crate has had an
+independent audit. They also bring `kem` 0.3.0, `sha3` 0.12.0, `shake` 0.1.0 and
+`turboshake` 0.7.1 (RustCrypto, MIT OR Apache-2.0). The vectors in
+`tests/vectors/confidential.json` are produced by Go's `crypto/hpke`
+(`MLKEM768X25519`), an independent implementation, and the key derivation is
+pinned by `xwing_key_derivation_is_pinned`.
+
 **base64 0.22.1** (already in the tree through other crates) encodes the
 4627-byte ML-DSA signature for the `vRPC-Signature-MLDSA` header, a third
 smaller than hex. Default features off, `alloc` on. License MIT OR Apache-2.0.
 
-**hpke 0.14.1** opens the HPKE request envelope (Base mode, DHKEM(X25519,
-HKDF-SHA256), HKDF-SHA256, AES-256-GCM) and exports the response secret.
-Pinned `=0.14.1` with default features off and only `alloc`, `aes` and `x25519`
-enabled: the sidecar needs one KEM and one AEAD, so ChaCha20-Poly1305, ML-KEM
-and X-Wing, the NIST P-curves, SHAKE and the crate's own random source stay out
+**hpke 0.15.2** opens the HPKE request envelope (Base mode, X-Wing or
+DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM) and exports the response secret.
+Pinned `=0.15.2` with default features off and only `alloc`, `aes`, `x25519`
+and `mlkem` enabled: the sidecar needs two KEMs and one AEAD, so
+ChaCha20-Poly1305, the NIST P-curves and the crate's own random source stay out
 of the build. License MIT/Apache-2.0;
 single owner Michael Rosenberg, <https://github.com/rozbb/rust-hpke>; released
-2026-09-06; MSRV 1.85. It rejects an all-zero X25519 shared secret as RFC 9180
+2026-11-26; MSRV 1.87. It rejects an all-zero X25519 shared secret as RFC 9180
 requires. The bus factor of one is mitigated by the exact pin and by the CFRG
 known-answer vector the test suite runs for this exact cipher suite.
 

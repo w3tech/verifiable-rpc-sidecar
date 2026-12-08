@@ -106,7 +106,7 @@ Standard HTTP clients (`fetch`/browsers) auto-decode `Content-Encoding` before e
 
 `GET /attestation?nonce=<hex>` returns a TDX quote bound to `REPORTDATA = signing_pubkey || user_nonce`. The caller MUST supply a 32-byte nonce as a freshness challenge; the enclave produces a fresh quote against it on every call (no caching).
 
-`GET /attestation?nonce=<hex>&v=2` (since v0.6.0) binds the ML-DSA-87 key instead: `REPORTDATA = SHA-256("vRPC-REPORTDATA-v2" ‖ mldsa_pubkey (2592B)) ‖ user_nonce`. v2 vouches only for the ML-DSA key; the Ed25519 key and the Ankr Confidential RPC encryption key are attested by v1. The tag is the 18 ASCII bytes of `vRPC-REPORTDATA-v2`, with no length prefix. A verifier recomputes the hash from `pubkey` in the response and compares it with `REPORTDATA[0..32]`. `v=1` or no `v` keeps the original layout and the 0.5.2 response. A v2 client must check `reportDataVersion == 2` and a 2592-byte `pubkey`: a proxy that drops the `v` parameter gets a v1 response.
+`GET /attestation?nonce=<hex>&v=2` (since v0.6.0) binds the post-quantum keys instead: `REPORTDATA = SHA-256("vRPC-REPORTDATA-v2" ‖ mldsa_pubkey (2592B) ‖ xwing_pubkey (1216B)) ‖ user_nonce`. `pubkey` is the ML-DSA-87 signing key and `encryptionPubkey` the X-Wing key of [Ankr Confidential RPC](#ankr-confidential-rpc-post-confidential); the Ed25519 key and the deprecated X25519 encryption key are attested by v1. The tag is the 18 ASCII bytes of `vRPC-REPORTDATA-v2`; neither the tag nor the fixed-length keys carry a length prefix. A verifier recomputes the hash from `pubkey` and `encryptionPubkey` in the response and compares it with `REPORTDATA[0..32]`. `v=1` or no `v` keeps the original layout and the 0.5.2 response. A v2 client must check `reportDataVersion == 2`, a 2592-byte `pubkey` and a 1216-byte `encryptionPubkey`: a proxy that drops the `v` parameter gets a v1 response.
 
 Missing or malformed nonce, or a `v` other than `1` or `2`, returns `400 Bad Request`.
 
@@ -144,6 +144,7 @@ Response:
 | `quote.report_data` | Echo of REPORTDATA bound into the quote (bare hex). |
 | `quote.vm_config` | Hex-encoded VM configuration. Empty unless the agent supplies it. |
 | `pubkey` | The key the quote binds, `0x`-prefixed hex. v1: the Ed25519 signing pubkey (32 B), identical to `vRPC-Pubkey` on every signed response. v2: the ML-DSA-87 signing pubkey (2592 B), verifies `vRPC-Signature-MLDSA`. |
+| `encryptionPubkey` | v2 only: the X-Wing (MLKEM768-X25519) public key, 1216 B, `0x`-prefixed hex, that Ankr Confidential RPC requests are encrypted to. Since v0.6.0. |
 | `reportDataVersion` | `2`; present only on a v2 response. A v1 response has no such field. Since v0.6.0. |
 | `composeHash` | `app-compose.json` hash reported by the dstack-guest-agent. Anchors the deployed image to a known, auditable compose file. |
 | `app_compose` | Raw `app-compose.json` text, verbatim from `dstack info` (`tcb_info.app_compose`) — the **preimage** of `composeHash`: `sha256(utf8(app_compose)) == composeHash`, with **no canonicalization** (dstack hashes the raw bytes). Lets a verifier recompute the compose hash and replay it into RTMR3 from a single `/attestation` fetch, without a separate `/info` call. Empty when no compose is bound (e.g. the simulator with `--allow-empty-compose-hash`). |
@@ -158,10 +159,17 @@ Ankr Confidential RPC keeps the request and the response readable only by the cl
 
 ### Formats
 
-- HPKE base mode ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) with one suite: KEM `0x0020` DHKEM(X25519, HKDF-SHA256), KDF `0x0001` HKDF-SHA256, AEAD `0x0002` AES-256-GCM.
+- HPKE base mode ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) with two suites, picked by the request header. Both use KDF `0x0001` HKDF-SHA256 and AEAD `0x0002` AES-256-GCM:
+
+  | Suite | `key_id` | KEM | `enc` | Key |
+  |-------|----------|-----|-------|-----|
+  | X-Wing, since v0.6.0 | `1` | `0x647a` MLKEM768-X25519 ([draft-ietf-hpke-pq](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/), [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)) | 1120 B | `encryptionPubkey` from `/attestation?v=2` |
+  | X25519, deprecated since v0.6.0 | `0` | `0x0020` DHKEM(X25519, HKDF-SHA256) | 32 B | X25519 form of the v1 `pubkey` |
+
 - Request and response encapsulation as in [RFC 9458](https://www.rfc-editor.org/rfc/rfc9458) §4.3 and §4.4 (byte formats only).
 - Inner request and response in known-length Binary HTTP ([RFC 9292](https://www.rfc-editor.org/rfc/rfc9292)).
-- Key: the X25519 (Montgomery) form of the Ed25519 `pubkey` returned by `/attestation` (libsodium `crypto_sign_ed25519_pk_to_curve25519`). The private key is derived from the same signing seed, so the TDX quote binds the encryption key too. `key_id` is `0`.
+- X-Wing key: the 32-byte X-Wing private key is HKDF-SHA256(salt = none, ikm = signing seed, info = `vRPC X-Wing decapsulation key v1`), so it is stable across restarts and the v2 quote binds its public key. A ciphertext whose X25519 part gives an all-zero shared secret is rejected.
+- X25519 key: the X25519 (Montgomery) form of the Ed25519 `pubkey` returned by a v1 `/attestation` (libsodium `crypto_sign_ed25519_pk_to_curve25519`). The private key is derived from the same signing seed, so the v1 quote binds the encryption key too. Kept for existing clients only: traffic recorded today under X25519 alone can be decrypted once a quantum computer breaks X25519, so new clients use X-Wing.
 
 Request:
 
@@ -169,8 +177,9 @@ Request:
 POST /confidential
 Content-Type: message/ohttp-req        (ignored by the sidecar)
 
-body = hdr ‖ enc (32 B) ‖ ct
-hdr  = key_id 0x00 ‖ 0x0020 ‖ 0x0001 ‖ 0x0002
+body = hdr ‖ enc ‖ ct
+hdr  = key_id 0x01 ‖ 0x647a ‖ 0x0001 ‖ 0x0002    X-Wing, enc 1120 B
+       key_id 0x00 ‖ 0x0020 ‖ 0x0001 ‖ 0x0002    X25519, enc 32 B
 ct   = HPKE SealBase(pkR, info = "message/bhttp request" ‖ 0x00 ‖ hdr, aad = "", pt = BHTTP request)
 ```
 
@@ -214,7 +223,7 @@ If N is above `--confidential-max-batch-size`, the answer is an encrypted 413 an
 
 ### Differences from RFC 9458
 
-- No key configuration resource: the key comes from `/attestation`, there is one fixed suite with `key_id` 0, and the key is derived from the signing key.
+- No key configuration resource: the keys come from `/attestation`, there are two fixed suites (`key_id` 1 X-Wing, `key_id` 0 X25519), and the keys are derived from the signing seed.
 - The outer status mirrors the inner status (inner 204, 205 and 304 become 200).
 - Errors after decryption are encrypted and signed responses.
 - The request `Content-Type` is not checked.
@@ -249,7 +258,7 @@ One exception after decryption: if the response cannot be sealed or signed (rand
 ### Operator notes
 
 - The upstream node logs failed calls with their method and error data. Keep container log export off in the CVM: no diagnostic log export, `public_logs: false` in the app compose.
-- The sidecar logs one `confidential call` line per `/confidential` call with the outcome class, outer and inner status, batch size, byte counts and durations; it never logs content. A call whose client disconnects before the answer is logged with outcome `cancelled` and status 0; an outer body that fails to arrive for a reason other than the cap gets an empty 400 and is logged as `request-read-failed`.
+- The sidecar logs one `confidential call` line per `/confidential` call with the outcome class, the KEM (`kem`: `x-wing`, `x25519`, or `none` before decapsulation; shows when the deprecated X25519 suite is no longer used), outer and inner status, batch size, byte counts and durations; it never logs content. A call whose client disconnects before the answer is logged with outcome `cancelled` and status 0; an outer body that fails to arrive for a reason other than the cap gets an empty 400 and is logged as `request-read-failed`.
 - Memory per call is about twice the node response (about 260 MiB at the 128 MiB default cap) plus up to about four times the request (about 32 MiB at the 8 MiB default). There is no concurrency limit, so concurrent large calls add up. Details in [DEPENDENCIES.md](DEPENDENCIES.md#memory-hygiene).
 
 ## Configuration
@@ -343,7 +352,7 @@ cargo test --test integration_blackbox -- --test-threads=1
 # 2 tests — dstack SDK baseline
 cargo test --test dstack_baseline -- --test-threads=1
 
-# 8 tests — Ankr Confidential RPC end to end
+# 9 tests — Ankr Confidential RPC end to end
 cargo test --test integration_confidential -- --test-threads=1
 ```
 
