@@ -642,7 +642,7 @@ pub fn verify_signed_response(
     // The ML-DSA-87 signature rides next to Ed25519 on every signed response;
     // its key comes from `/attestation`, so here only its encoding is checked.
     use base64::Engine as _;
-    let mldsa_b64 = header_str(&resp.headers, "vrpc-signature-mldsa87");
+    let mldsa_b64 = header_str(&resp.headers, "vrpc-signature-mldsa");
     let mldsa = base64::engine::general_purpose::STANDARD
         .decode(mldsa_b64)
         .map_err(to_err)?;

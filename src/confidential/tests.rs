@@ -1004,7 +1004,7 @@ async fn node_response_is_reduced_to_status_content_type_and_body() {
             "vrpc-batch-size",
             "vrpc-pubkey",
             "vrpc-signature",
-            "vrpc-signature-mldsa87",
+            "vrpc-signature-mldsa",
             "vrpc-timestamp"
         ]
     );
@@ -1478,7 +1478,7 @@ mod router {
                 "vrpc-batch-size",
                 "vrpc-pubkey",
                 "vrpc-signature",
-                "vrpc-signature-mldsa87",
+                "vrpc-signature-mldsa",
                 "vrpc-timestamp"
             ]
         );
@@ -1637,7 +1637,7 @@ mod router {
                 .expect("sign");
             assert_eq!(header(&headers, "vrpc-signature"), expected.signature_hex());
             assert_eq!(
-                header(&headers, "vrpc-signature-mldsa87"),
+                header(&headers, "vrpc-signature-mldsa"),
                 expected.mldsa_signature_b64()
             );
         }

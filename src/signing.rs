@@ -130,7 +130,7 @@ impl SignedResponse {
     }
 
     /// Standard base64 with padding (RFC 4648 section 4) for the
-    /// `vRPC-Signature-MLDSA87` header: 6172 chars, a third smaller than hex.
+    /// `vRPC-Signature-MLDSA` header: 6172 chars, a third smaller than hex.
     pub fn mldsa_signature_b64(&self) -> String {
         BASE64.encode(&self.mldsa_signature)
     }

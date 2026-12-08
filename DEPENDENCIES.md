@@ -26,7 +26,7 @@ cross-implementation check against `@noble/post-quantum` (the SDK's verifier)
 cover the main risks; swapping the crate later does not change the wire format.
 
 **base64 0.22.1** (already in the tree through other crates) encodes the
-4627-byte ML-DSA signature for the `vRPC-Signature-MLDSA87` header, a third
+4627-byte ML-DSA signature for the `vRPC-Signature-MLDSA` header, a third
 smaller than hex. Default features off, `alloc` on. License MIT OR Apache-2.0.
 
 **hpke 0.14.1** opens the HPKE request envelope (Base mode, DHKEM(X25519,

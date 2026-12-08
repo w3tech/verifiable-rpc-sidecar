@@ -14,7 +14,7 @@
 //! always bound into the quote.
 //!
 //! REPORTDATA v2 (`?v=2`) =
-//! `SHA-256("vRPC-REPORTDATA-v2" || ed25519_pubkey (32B) || mldsa87_pubkey (2592B)) || user_nonce (32B)`
+//! `SHA-256("vRPC-REPORTDATA-v2" || ed25519_pubkey (32B) || mldsa_pubkey (2592B)) || user_nonce (32B)`
 //! — binds the ML-DSA-87 key too, for clients that verify both signatures.
 //! Any other `v` → `400 Bad Request`.
 //!
