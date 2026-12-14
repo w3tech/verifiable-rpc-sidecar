@@ -20,7 +20,7 @@ path = "src/main.rs"
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 anyhow = "1"
 axum = "0.8"
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 bhttp = { version = "=0.8.0", default-features = false }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
