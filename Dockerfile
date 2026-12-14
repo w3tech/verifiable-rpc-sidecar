@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # ---------- planner: emit recipe.json ----------
-FROM rust:1.100-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS planner
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS planner
 WORKDIR /build
 RUN cargo install --locked cargo-chef --version 0.1.71
 COPY Cargo.toml Cargo.lock ./
@@ -9,7 +9,7 @@ COPY src ./src
 RUN cargo chef prepare --recipe-path recipe.json
 
 # ---------- cook: compile deps for musl ----------
-FROM rust:1.100-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS cook
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS cook
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         musl-tools \
